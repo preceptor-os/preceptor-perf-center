@@ -1,0 +1,623 @@
+#!/bin/bash
+# Preceptor OS — helper Polkit de performance (invocado exclusivamente via pkexec).
+# Aceita exactamente um argv: apply|revert. Sem eval, sem PATH herdado, sem reboot.
+set -euo pipefail
+export PATH="/usr/bin:/bin"
+umask 022
+
+readonly HELPER_NAME="preceptor-perf-apply"
+readonly BACKUP_DIR="/var/lib/preceptor/perf-backup"
+readonly MANIFEST="${BACKUP_DIR}/MANIFEST"
+readonly SYSCTL_DROPIN="/etc/sysctl.d/zz-preceptor-perf.conf"
+readonly LEGACY_SYSCTL_DROPIN="/etc/sysctl.d/100-preceptor-perf.conf"
+readonly TMPFILES_DROPIN="/etc/tmpfiles.d/preceptor-perf-thp.conf"
+readonly UNIT_PATH="/etc/systemd/system/preceptor-perf.service"
+readonly GRUB_DEFAULT="/etc/default/grub"
+readonly GRUB_CFG="/boot/grub/grub.cfg"
+readonly FSTAB="/etc/fstab"
+readonly THP_ENABLED="/sys/kernel/mm/transparent_hugepage/enabled"
+readonly NVIDIA_VENDOR="10de"
+
+refuse() {
+  echo "[ERRO] ${HELPER_NAME}: $*" >&2
+  exit 66
+}
+
+usage() {
+  echo "[ERRO] ${HELPER_NAME}: aceita exactamente um argv apply|revert (zero-injection)." >&2
+  exit 64
+}
+
+is_symlink() {
+  [[ -L "$1" ]]
+}
+
+refuse_if_symlink() {
+  local path="$1"
+  if is_symlink "${path}"; then
+    refuse "recusou symlink: ${path}"
+  fi
+}
+
+refuse_if_symlink_or_escape() {
+  local path="$1"
+  local home_real="$2"
+  local resolved
+  refuse_if_symlink "${path}"
+  if [[ -e "${path}" ]]; then
+    resolved="$(/usr/bin/realpath -e -- "${path}")"
+    case "${resolved}" in
+      "${home_real}"|"${home_real}"/*) ;;
+      *) refuse "path escapou de HOME: ${path} -> ${resolved}" ;;
+    esac
+  fi
+}
+
+chmod_noref() {
+  local mode="$1"
+  local path="$2"
+  if /usr/bin/chmod --help 2>/dev/null | /usr/bin/grep -q -- '--no-dereference'; then
+    /usr/bin/chmod --no-dereference "${mode}" -- "${path}"
+  else
+    refuse_if_symlink "${path}"
+    /usr/bin/chmod "${mode}" -- "${path}"
+  fi
+}
+
+make_root_temp() {
+  local dir tmp
+  if [[ -d "${BACKUP_DIR}" && ! -L "${BACKUP_DIR}" ]]; then
+    dir="${BACKUP_DIR}"
+  elif [[ -d /run && ! -L /run ]]; then
+    dir="/run"
+  else
+    refuse "sem diretorio root-owned para temporario"
+  fi
+  tmp="$(/usr/bin/mktemp --tmpdir="${dir}" preceptor-perf.XXXXXX)"
+  /usr/bin/chown root:root -- "${tmp}"
+  chmod_noref "0600" "${tmp}"
+  printf '%s' "${tmp}"
+}
+
+assert_grub_cfg_safe() {
+  if [[ -e "${GRUB_CFG}" || -L "${GRUB_CFG}" ]]; then
+    refuse_if_symlink "${GRUB_CFG}"
+    if [[ -f "${GRUB_CFG}" ]] && /usr/bin/grep -q 'mitigations=off' "${GRUB_CFG}"; then
+      refuse "grub.cfg contem mitigations=off"
+    fi
+  fi
+}
+
+ensure_user_dir() {
+  local path="$1"
+  local uid="$2"
+  local gid="$3"
+  local mode="$4"
+  local home_real="$5"
+  refuse_if_symlink_or_escape "${path}" "${home_real}"
+  if [[ ! -d "${path}" ]]; then
+    /usr/bin/mkdir -- "${path}"
+    refuse_if_symlink "${path}"
+    /usr/bin/chown -h "${uid}:${gid}" -- "${path}"
+    chmod_noref "${mode}" "${path}"
+    refuse_if_symlink "${path}"
+  fi
+  refuse_if_symlink_or_escape "${path}" "${home_real}"
+}
+
+nvidia_pci_present() {
+  local vendor_file vendor
+  shopt -s nullglob
+  for vendor_file in /sys/bus/pci/devices/*/vendor; do
+    vendor="$(/usr/bin/tr -d '[:space:]' < "${vendor_file}" 2>/dev/null || true)"
+    vendor="${vendor#0x}"
+    vendor="${vendor#0X}"
+    vendor="$(printf '%s' "${vendor}" | /usr/bin/tr 'A-F' 'a-f')"
+    if [[ "${vendor}" == "${NVIDIA_VENDOR}" ]]; then
+      shopt -u nullglob
+      return 0
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+detect_profile() {
+  local chassis
+  chassis="$(/usr/bin/tr -d '[:space:]' < /sys/class/dmi/id/chassis_type 2>/dev/null || true)"
+  case "${chassis}" in
+    8|9|10|11|14|30|31|32) echo "laptop" ;;
+    *) echo "workstation" ;;
+  esac
+}
+
+ac_online() {
+  local type_file online_file type online
+  shopt -s nullglob
+  for type_file in /sys/class/power_supply/*/type; do
+    type="$(/usr/bin/tr -d '[:space:]' < "${type_file}")"
+    if [[ "${type}" != "Mains" ]]; then
+      continue
+    fi
+    online_file="${type_file%/type}/online"
+    if [[ -f "${online_file}" ]]; then
+      online="$(/usr/bin/tr -d '[:space:]' < "${online_file}")"
+      if [[ "${online}" == "1" ]]; then
+        shopt -u nullglob
+        return 0
+      fi
+    fi
+  done
+  shopt -u nullglob
+  return 1
+}
+
+strip_nvidia_tokens() {
+  local cmdline="$1"
+  local token
+  local out=""
+  for token in ${cmdline}; do
+    case "${token}" in
+      nvidia_drm.*) ;;
+      *)
+        if [[ -z "${out}" ]]; then
+          out="${token}"
+        else
+          out="${out} ${token}"
+        fi
+        ;;
+    esac
+  done
+  printf '%s' "${out}"
+}
+
+ensure_nvidia_tokens() {
+  local cmdline="$1"
+  local stripped
+  stripped="$(strip_nvidia_tokens "${cmdline}")"
+  if [[ -z "${stripped}" ]]; then
+    printf '%s' "nvidia_drm.modeset=1 nvidia_drm.fbdev=1"
+  else
+    printf '%s' "${stripped} nvidia_drm.modeset=1 nvidia_drm.fbdev=1"
+  fi
+}
+
+backup_path_for() {
+  local src="$1"
+  local key
+  key="$(printf '%s' "${src}" | /usr/bin/tr '/' '_')"
+  printf '%s/%s' "${BACKUP_DIR}" "${key}"
+}
+
+record_manifest() {
+  local src="$1"
+  local state="$2"
+  printf '%s %s\n' "${state}" "${src}" >> "${MANIFEST}"
+}
+
+user_env_home_real() {
+  local uid home
+  uid="${PKEXEC_UID:-}"
+  if [[ -z "${uid}" || ! "${uid}" =~ ^[0-9]+$ || "${uid}" -eq 0 ]]; then
+    return 1
+  fi
+  home="$(/usr/bin/getent passwd "${uid}" | /usr/bin/awk -F: '{print $6}')"
+  if [[ -z "${home}" || "${home}" != /* || ! -d "${home}" ]]; then
+    refuse "home absoluto do PKEXEC_UID ${uid} indisponivel"
+  fi
+  refuse_if_symlink "${home}"
+  /usr/bin/realpath -e -- "${home}"
+}
+
+assert_user_env_components() {
+  local src="$1"
+  local home_real="$2"
+  local home
+  home="$(/usr/bin/getent passwd "${PKEXEC_UID}" | /usr/bin/awk -F: '{print $6}')"
+  refuse_if_symlink_or_escape "${home}" "${home_real}"
+  refuse_if_symlink_or_escape "${home}/.config" "${home_real}"
+  refuse_if_symlink_or_escape "${home}/.config/environment.d" "${home_real}"
+  refuse_if_symlink_or_escape "${src}" "${home_real}"
+}
+
+assert_path_safe_for_user_env() {
+  local src="$1"
+  local home_real
+  if [[ "${src}" =~ ^/home/[A-Za-z0-9._-]+/\.config/environment\.d/100-preceptor-perf\.conf$ ]]; then
+    home_real="$(user_env_home_real)" || refuse "PKEXEC_UID necessario para path de environment.d"
+    assert_user_env_components "${src}" "${home_real}"
+  fi
+}
+
+backup_one() {
+  local src="$1"
+  local dest
+  dest="$(backup_path_for "${src}")"
+  refuse_if_symlink "${src}"
+  assert_path_safe_for_user_env "${src}"
+  if [[ -e "${src}" ]]; then
+    refuse_if_symlink "${src}"
+    assert_path_safe_for_user_env "${src}"
+    /usr/bin/cp -a --no-dereference -- "${src}" "${dest}"
+    record_manifest "${src}" "PRESENT"
+  else
+    record_manifest "${src}" "ABSENT"
+  fi
+}
+
+ensure_backup_dir() {
+  if [[ -L "${BACKUP_DIR}" ]]; then
+    refuse "backup dir e symlink: ${BACKUP_DIR}"
+  fi
+  if [[ -d "${BACKUP_DIR}" && -f "${MANIFEST}" ]]; then
+    refuse_if_symlink "${BACKUP_DIR}"
+    refuse_if_symlink "${MANIFEST}"
+    return 0
+  fi
+  /usr/bin/mkdir -p -- "${BACKUP_DIR}"
+  /usr/bin/chown root:root -- "${BACKUP_DIR}"
+  /usr/bin/chmod 0700 -- "${BACKUP_DIR}"
+}
+
+write_sysctl_dropin() {
+  local profile="$1"
+  local swappiness
+  refuse_if_symlink "${SYSCTL_DROPIN}"
+  if [[ "${profile}" == "laptop" ]]; then
+    swappiness=60
+  else
+    swappiness=10
+  fi
+  /usr/bin/cat > "${SYSCTL_DROPIN}" <<EOF
+# Preceptor OS v1.6.1 — persistent performance profile (${profile})
+# Allowlist: vm.swappiness only. Never overrides 95-preceptor-hardening.conf.
+vm.swappiness = ${swappiness}
+EOF
+  /usr/bin/chown root:root -- "${SYSCTL_DROPIN}"
+  /usr/bin/chmod 0644 -- "${SYSCTL_DROPIN}"
+  if /usr/bin/grep -Eq 'kptr_restrict|suid_dumpable|kexec_load_disabled|bpf_jit_harden|send_redirects|accept_redirects|log_martians' "${SYSCTL_DROPIN}"; then
+    refuse "drop-in sysctl tentou gravar chave de hardening"
+  fi
+}
+
+write_tmpfiles_dropin() {
+  refuse_if_symlink "${TMPFILES_DROPIN}"
+  /usr/bin/mkdir -p -- /etc/tmpfiles.d
+  /usr/bin/cat > "${TMPFILES_DROPIN}" <<'EOF'
+# Preceptor OS v1.6.1 — persist THP madvise (never always)
+w /sys/kernel/mm/transparent_hugepage/enabled - - - - madvise
+EOF
+  /usr/bin/chown root:root -- "${TMPFILES_DROPIN}"
+  /usr/bin/chmod 0644 -- "${TMPFILES_DROPIN}"
+}
+
+write_unit() {
+  refuse_if_symlink "${UNIT_PATH}"
+  /usr/bin/cat > "${UNIT_PATH}" <<'EOF'
+[Unit]
+Description=Preceptor OS AC performance power profile
+After=power-profiles-daemon.service
+Wants=power-profiles-daemon.service
+ConditionACPower=true
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/powerprofilesctl set performance
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  /usr/bin/chown root:root -- "${UNIT_PATH}"
+  /usr/bin/chmod 0644 -- "${UNIT_PATH}"
+}
+
+rewrite_grub_line() {
+  local line="$1"
+  local nvidia="$2"
+  local prefix quoted cmdline rewritten
+  if [[ "${line}" =~ ^(GRUB_CMDLINE_LINUX_DEFAULT=)\"(.*)\"$ ]]; then
+    prefix="${BASH_REMATCH[1]}"
+    cmdline="${BASH_REMATCH[2]}"
+    quoted=1
+  elif [[ "${line}" =~ ^(GRUB_CMDLINE_LINUX=)\"(.*)\"$ ]]; then
+    prefix="${BASH_REMATCH[1]}"
+    cmdline="${BASH_REMATCH[2]}"
+    quoted=1
+  else
+    printf '%s\n' "${line}"
+    return 0
+  fi
+  if [[ "${nvidia}" -eq 1 ]]; then
+    rewritten="$(ensure_nvidia_tokens "${cmdline}")"
+  else
+    rewritten="$(strip_nvidia_tokens "${cmdline}")"
+  fi
+  if [[ "${rewritten}" == *mitigations=off* ]]; then
+    refuse "rewrite GRUB produziria mitigations=off"
+  fi
+  if [[ "${quoted}" -eq 1 ]]; then
+    printf '%s"%s"\n' "${prefix}" "${rewritten}"
+  fi
+}
+
+apply_grub() {
+  local nvidia=0
+  local tmp
+  refuse_if_symlink "${GRUB_DEFAULT}"
+  if [[ ! -f "${GRUB_DEFAULT}" ]]; then
+    return 0
+  fi
+  if nvidia_pci_present; then
+    nvidia=1
+  fi
+  tmp="$(/usr/bin/mktemp)"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    rewrite_grub_line "${line}" "${nvidia}"
+  done < "${GRUB_DEFAULT}" > "${tmp}"
+  if /usr/bin/grep -q 'mitigations=off' "${tmp}"; then
+    /usr/bin/rm -f -- "${tmp}"
+    refuse "GRUB resultante contem mitigations=off"
+  fi
+  /usr/bin/cat -- "${tmp}" > "${GRUB_DEFAULT}"
+  /usr/bin/rm -f -- "${tmp}"
+  /usr/bin/chown root:root -- "${GRUB_DEFAULT}"
+  if [[ -x /usr/bin/grub-mkconfig ]]; then
+    refuse_if_symlink "${GRUB_CFG}"
+    /usr/bin/grub-mkconfig -o "${GRUB_CFG}"
+    assert_grub_cfg_safe
+    if [[ -f "${GRUB_CFG}" ]]; then
+      /usr/bin/chmod 0600 -- "${GRUB_CFG}"
+    fi
+  fi
+}
+
+apply_fstab_tmp() {
+  local tmp
+  refuse_if_symlink "${FSTAB}"
+  if [[ ! -f "${FSTAB}" ]]; then
+    return 0
+  fi
+  tmp="$(/usr/bin/mktemp)"
+  /usr/bin/awk '
+    BEGIN { OFS="\t" }
+    $1 ~ /^#/ || NF < 4 { print $0; next }
+    $2 == "/tmp" && $3 == "tmpfs" {
+      n = split($4, opts, ",")
+      have_nosuid = 0
+      have_nodev = 0
+      for (i = 1; i <= n; i++) {
+        if (opts[i] == "nosuid") have_nosuid = 1
+        if (opts[i] == "nodev") have_nodev = 1
+      }
+      extra = $4
+      if (!have_nosuid) extra = extra ",nosuid"
+      if (!have_nodev) extra = extra ",nodev"
+      print $1, $2, $3, extra, $5, $6
+      next
+    }
+    { print $0 }
+  ' "${FSTAB}" > "${tmp}"
+  /usr/bin/cat -- "${tmp}" > "${FSTAB}"
+  /usr/bin/rm -f -- "${tmp}"
+  /usr/bin/chown root:root -- "${FSTAB}"
+}
+
+apply_user_environment() {
+  local uid gid home home_real env_dir env_file cache_tmp cargo_target trivy_cache tmp
+  uid="${PKEXEC_UID:-}"
+  if [[ -z "${uid}" || ! "${uid}" =~ ^[0-9]+$ || "${uid}" -eq 0 ]]; then
+    echo "[OK] ${HELPER_NAME}: PKEXEC_UID ausente; environment.d de utilizador omitido." >&2
+    return 0
+  fi
+  home="$(/usr/bin/getent passwd "${uid}" | /usr/bin/awk -F: '{print $6}')"
+  gid="$(/usr/bin/getent passwd "${uid}" | /usr/bin/awk -F: '{print $4}')"
+  if [[ -z "${home}" || "${home}" != /* || ! -d "${home}" ]]; then
+    refuse "home absoluto do PKEXEC_UID ${uid} indisponivel"
+  fi
+  refuse_if_symlink "${home}"
+  home_real="$(/usr/bin/realpath -e -- "${home}")"
+  env_dir="${home}/.config/environment.d"
+  env_file="${env_dir}/100-preceptor-perf.conf"
+  cache_tmp="${home}/.cache/preceptor-tmp"
+  cargo_target="${home}/.cache/cargo-target"
+  trivy_cache="${home}/.cache/trivy"
+  refuse_if_symlink_or_escape "${home}/.config" "${home_real}"
+  refuse_if_symlink_or_escape "${home}/.cache" "${home_real}"
+  refuse_if_symlink_or_escape "${env_dir}" "${home_real}"
+  refuse_if_symlink_or_escape "${env_file}" "${home_real}"
+  refuse_if_symlink_or_escape "${cache_tmp}" "${home_real}"
+  refuse_if_symlink_or_escape "${cargo_target}" "${home_real}"
+  refuse_if_symlink_or_escape "${trivy_cache}" "${home_real}"
+  ensure_user_dir "${home}/.config" "${uid}" "${gid}" "0755" "${home_real}"
+  ensure_user_dir "${home}/.cache" "${uid}" "${gid}" "0755" "${home_real}"
+  ensure_user_dir "${env_dir}" "${uid}" "${gid}" "0755" "${home_real}"
+  ensure_user_dir "${cache_tmp}" "${uid}" "${gid}" "0700" "${home_real}"
+  ensure_user_dir "${cargo_target}" "${uid}" "${gid}" "0700" "${home_real}"
+  ensure_user_dir "${trivy_cache}" "${uid}" "${gid}" "0700" "${home_real}"
+  refuse_if_symlink "${env_file}"
+  tmp="$(make_root_temp)"
+  /usr/bin/cat > "${tmp}" <<EOF
+# Preceptor OS — caches absolutos fora do tmpfs /tmp
+TMPDIR=${cache_tmp}
+CARGO_TARGET_DIR=${cargo_target}
+TRIVY_CACHE_DIR=${trivy_cache}
+EOF
+  refuse_if_symlink "${env_file}"
+  /usr/bin/mv -T -- "${tmp}" "${env_file}"
+  /usr/bin/chown -h "${uid}:${gid}" -- "${env_file}"
+  chmod_noref "0644" "${env_file}"
+  refuse_if_symlink "${env_file}"
+}
+
+user_env_path() {
+  local uid home
+  uid="${PKEXEC_UID:-}"
+  if [[ -z "${uid}" || ! "${uid}" =~ ^[0-9]+$ || "${uid}" -eq 0 ]]; then
+    return 1
+  fi
+  home="$(/usr/bin/getent passwd "${uid}" | /usr/bin/awk -F: '{print $6}')"
+  if [[ -z "${home}" || "${home}" != /* ]]; then
+    return 1
+  fi
+  printf '%s/.config/environment.d/100-preceptor-perf.conf' "${home}"
+}
+
+apply_runtime() {
+  if [[ -f "${SYSCTL_DROPIN}" ]]; then
+    /usr/bin/sysctl -p "${SYSCTL_DROPIN}" >/dev/null
+  fi
+  if [[ -w "${THP_ENABLED}" ]]; then
+    printf 'madvise\n' > "${THP_ENABLED}"
+  fi
+  if ac_online && [[ -x /usr/bin/powerprofilesctl ]]; then
+    /usr/bin/powerprofilesctl set performance || true
+  fi
+  if /usr/bin/findmnt -n /tmp >/dev/null 2>&1; then
+    /usr/bin/mount -o remount /tmp || true
+  fi
+  if [[ -x /usr/bin/systemctl ]]; then
+    /usr/bin/systemctl daemon-reload || true
+    /usr/bin/systemctl enable --now preceptor-perf.service || true
+  fi
+}
+
+do_apply() {
+  local profile env_file=""
+  profile="$(detect_profile)"
+  ensure_backup_dir
+  if [[ ! -f "${MANIFEST}" ]]; then
+    : > "${MANIFEST}"
+    /usr/bin/chmod 0600 -- "${MANIFEST}"
+    backup_one "${SYSCTL_DROPIN}"
+    backup_one "${TMPFILES_DROPIN}"
+    backup_one "${UNIT_PATH}"
+    backup_one "${GRUB_DEFAULT}"
+    backup_one "${GRUB_CFG}"
+    backup_one "${FSTAB}"
+    if env_file="$(user_env_path)"; then
+      backup_one "${env_file}"
+    fi
+  fi
+  if ! /usr/bin/grep -Fq -- "${SYSCTL_DROPIN}" "${MANIFEST}"; then
+    backup_one "${SYSCTL_DROPIN}"
+  fi
+  write_sysctl_dropin "${profile}"
+  if [[ -e "${LEGACY_SYSCTL_DROPIN}" || -L "${LEGACY_SYSCTL_DROPIN}" ]]; then
+    refuse_if_symlink "${LEGACY_SYSCTL_DROPIN}"
+    /usr/bin/rm -f -- "${LEGACY_SYSCTL_DROPIN}"
+  fi
+  write_tmpfiles_dropin
+  write_unit
+  apply_grub
+  apply_fstab_tmp
+  apply_user_environment
+  apply_runtime
+  echo "[OK] ${HELPER_NAME}: apply profile=${profile} nvidia_pci=$(nvidia_pci_present && echo yes || echo no)" >&2
+}
+
+path_is_allowlisted() {
+  local src="$1"
+  case "${src}" in
+    /etc/sysctl.d/zz-preceptor-perf.conf|/etc/sysctl.d/100-preceptor-perf.conf|/etc/tmpfiles.d/preceptor-perf-thp.conf|/etc/systemd/system/preceptor-perf.service|/etc/default/grub|/boot/grub/grub.cfg|/etc/fstab)
+      return 0
+      ;;
+  esac
+  if [[ "${src}" =~ ^/home/[A-Za-z0-9._-]+/\.config/environment\.d/100-preceptor-perf\.conf$ ]]; then
+    return 0
+  fi
+  return 1
+}
+
+restore_one() {
+  local state="$1"
+  local src="$2"
+  local dest tmp
+  if ! path_is_allowlisted "${src}"; then
+    refuse "manifesto contem path fora da allowlist: ${src}"
+  fi
+  dest="$(backup_path_for "${src}")"
+  refuse_if_symlink "${src}"
+  refuse_if_symlink "${dest}"
+  assert_path_safe_for_user_env "${src}"
+  case "${state}" in
+    PRESENT)
+      if [[ ! -e "${dest}" ]]; then
+        refuse "backup em falta para ${src}"
+      fi
+      assert_path_safe_for_user_env "${src}"
+      refuse_if_symlink "${src}"
+      if [[ "${src}" =~ ^/home/[A-Za-z0-9._-]+/\.config/environment\.d/100-preceptor-perf\.conf$ ]]; then
+        tmp="$(make_root_temp)"
+        /usr/bin/cp -a --no-dereference -- "${dest}" "${tmp}"
+        refuse_if_symlink "${src}"
+        /usr/bin/mv -T -- "${tmp}" "${src}"
+      else
+        /usr/bin/cp -a --no-dereference -- "${dest}" "${src}"
+      fi
+      ;;
+    ABSENT)
+      if [[ -e "${src}" || -L "${src}" ]]; then
+        refuse_if_symlink "${src}"
+        assert_path_safe_for_user_env "${src}"
+        refuse_if_symlink "${src}"
+        /usr/bin/rm -f -- "${src}"
+      fi
+      ;;
+    *)
+      refuse "manifesto invalido para ${src}"
+      ;;
+  esac
+}
+
+do_revert() {
+  local state src
+  if [[ ! -d "${BACKUP_DIR}" || -L "${BACKUP_DIR}" ]]; then
+    refuse "backup ausente ou symlink: ${BACKUP_DIR}"
+  fi
+  if [[ ! -f "${MANIFEST}" || -L "${MANIFEST}" ]]; then
+    refuse "manifesto de backup em falta: ${MANIFEST}"
+  fi
+  while read -r state src; do
+    [[ -z "${state}" ]] && continue
+    restore_one "${state}" "${src}"
+  done < "${MANIFEST}"
+  /usr/bin/sysctl --system >/dev/null || true
+  if /usr/bin/findmnt -n /tmp >/dev/null 2>&1; then
+    /usr/bin/mount -o remount /tmp || true
+  fi
+  if [[ -x /usr/bin/grub-mkconfig && -f "${GRUB_DEFAULT}" ]]; then
+    refuse_if_symlink "${GRUB_CFG}"
+    /usr/bin/grub-mkconfig -o "${GRUB_CFG}"
+    assert_grub_cfg_safe
+    if [[ -f "${GRUB_CFG}" ]]; then
+      /usr/bin/chmod 0600 -- "${GRUB_CFG}"
+    fi
+  fi
+  if [[ -x /usr/bin/systemctl ]]; then
+    /usr/bin/systemctl daemon-reload || true
+  fi
+  echo "[OK] ${HELPER_NAME}: revert concluido a partir de ${BACKUP_DIR}" >&2
+}
+
+if [[ "$#" -ne 1 ]]; then
+  usage
+fi
+
+action="$1"
+case "${action}" in
+  apply|revert) ;;
+  *) usage ;;
+esac
+
+if [[ "$(/usr/bin/id -u)" -ne 0 ]]; then
+  echo "[ERRO] ${HELPER_NAME}: deve ser executado via pkexec (UID 0)." >&2
+  exit 2
+fi
+
+case "${action}" in
+  apply) do_apply ;;
+  revert) do_revert ;;
+esac
+
+exit 0

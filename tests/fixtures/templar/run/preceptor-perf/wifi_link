@@ -1,0 +1,3 @@
+iface=wlp5s0
+freq_mhz=2452
+channel=9

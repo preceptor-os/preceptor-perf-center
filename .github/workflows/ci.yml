@@ -1,0 +1,247 @@
+name: CI — ADR-121 Priority Matrix
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  p0-validate-whitebox:
+    name: P0 — bash -n, Zero-Secrets, WAN hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Syntax, secrets, WAN hygiene, helper argv
+        run: |
+          set -euo pipefail
+          bash -n packaging/preceptor-perf-apply
+          bash -n install.sh
+          ! test -f .env
+          ! test -f .env.local
+          if grep -RInE 'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY' src ui packaging install.sh Cargo.toml README.md README.pt-BR.md 2>/dev/null; then
+            echo "ERROR: private key material detected" >&2
+            exit 1
+          fi
+          sonar_a="NO"
+          sonar_b="SONAR"
+          noscan_a="BEGIN-"
+          noscan_b="NOSCAN"
+          skip_a="sonar."
+          skip_b="skip"
+          sonar_pat="//${sonar_a}${sonar_b}|/\\* *${sonar_a}${sonar_b} *\\*/|${skip_a}${skip_b} *= *true|${noscan_a}${noscan_b}|@SuppressWarnings\\(\"all\"\\)"
+          if grep -RInE "${sonar_pat}" src ui packaging install.sh Cargo.toml README.md README.pt-BR.md 2>/dev/null; then
+            echo "ERROR: Sonar bypass directive detected" >&2
+            exit 1
+          fi
+          scan_paths=""
+          for p in src ui packaging install.sh Cargo.toml README.md README.pt-BR.md; do
+            if [ -e "$p" ]; then
+              scan_paths="$scan_paths $p"
+            fi
+          done
+          if [ -n "$scan_paths" ]; then
+            if grep -RInE '192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]+\.[0-9]+' $scan_paths; then
+              echo "ERROR: RFC1918 address detected in product files" >&2
+              exit 1
+            fi
+            if grep -RInE '/home/[a-z][a-z0-9._-]*/' $scan_paths; then
+              echo "ERROR: concrete personal home path detected" >&2
+              exit 1
+            fi
+            if grep -RInE '/home/[A-Za-z0-9._-]+/\.local/bin/' $scan_paths; then
+              echo "ERROR: personal ~/.local/bin path detected" >&2
+              exit 1
+            fi
+          fi
+          if grep -n '/home/' packaging/preceptor-perf-apply | grep -vE '/home/\[A-Za-z0-9\._-\]\+'; then
+            echo "ERROR: helper /home/ path is not the generic user allowlist" >&2
+            exit 1
+          fi
+          if grep -nE 'nvidia-smi|[[:space:]]reboot[[:space:]]|/usr/bin/reboot|systemctl[[:space:]]+reboot' packaging/preceptor-perf-apply; then
+            echo "ERROR: helper contains a forbidden mutation token" >&2
+            exit 1
+          fi
+          grep -q 'org.preceptor.perf.apply' packaging/org.preceptor.perf.policy
+          grep -q '/usr/local/libexec/preceptor-perf-apply' packaging/org.preceptor.perf.policy
+          grep -q 'allow_gui">false' packaging/org.preceptor.perf.policy
+          grep -q '^Exec=preceptor-performance-center$' packaging/preceptor-performance-center.desktop
+          set +e
+          bash packaging/preceptor-perf-apply apply extra
+          extra=$?
+          bash packaging/preceptor-perf-apply
+          noargs=$?
+          bash packaging/preceptor-perf-apply bogus
+          bogus=$?
+          set -e
+          test "$extra" -eq 64
+          test "$noargs" -eq 64
+          test "$bogus" -eq 64
+
+      - name: Strix Whitebox when present
+        run: |
+          set -euo pipefail
+          if command -v strix >/dev/null 2>&1; then
+            strix whitebox . --fail-on-high --sarif strix-whitebox.sarif
+          else
+            echo "strix not present on GitHub ubuntu-latest; degrading to bash/fmt/clippy/test/audit gates."
+          fi
+
+  p1-cve-sca:
+    name: P1 — cargo audit (strix optional)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [p0-validate-whitebox]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: CVE / SCA
+        run: |
+          set -euo pipefail
+          if command -v strix >/dev/null 2>&1; then
+            strix cve-audit . --fail-on-high --sarif strix-cve.sarif
+          else
+            echo "strix not present on GitHub ubuntu-latest; continuing with cargo audit."
+          fi
+          if ! command -v cargo-audit >/dev/null 2>&1; then
+            cargo install cargo-audit --locked
+          fi
+          cargo audit
+
+  p2-test:
+    name: P2 — cargo fmt, clippy, test, py_compile
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [p1-cve-sca]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Format, lint, real tests, UI compile
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          python3 -m py_compile ui/preceptor-performance-center
+
+  p3-build-blackbox:
+    name: P3 — hardened ELF, self-test, helper 64, RELRO, zero TCP
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [p2-test]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Rust Cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build hardened ELF and CLI blackbox substitutes
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,-z,noexecstack"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          ./target/release/preceptor-perf-center --self-test
+          set +e
+          bash packaging/preceptor-perf-apply apply extra
+          extra=$?
+          bash packaging/preceptor-perf-apply
+          noargs=$?
+          set -e
+          test "$extra" -eq 64
+          test "$noargs" -eq 64
+          readelf -lW target/release/preceptor-perf-center | grep -q "GNU_RELRO"
+          readelf -dW target/release/preceptor-perf-center | grep -q "BIND_NOW"
+          python3 - <<'PY'
+          import os, subprocess, sys, time
+
+          proc = subprocess.Popen(["./target/release/preceptor-perf-center", "--self-test"])
+          pid = proc.pid
+
+          def socket_inodes(pid):
+              inodes = set()
+              fd_dir = f"/proc/{pid}/fd"
+              try:
+                  names = os.listdir(fd_dir)
+              except FileNotFoundError:
+                  return inodes
+              for name in names:
+                  try:
+                      target = os.readlink(os.path.join(fd_dir, name))
+                  except OSError:
+                      continue
+                  if target.startswith("socket:[") and target.endswith("]"):
+                      inodes.add(target[8:-1])
+              return inodes
+
+          def listening_tcp(inodes):
+              if not inodes:
+                  return False
+              for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+                  try:
+                      with open(path, encoding="utf-8") as fh:
+                          next(fh, None)
+                          for line in fh:
+                              parts = line.split()
+                              if len(parts) > 9 and parts[3] == "0A" and parts[9] in inodes:
+                                  return True
+                  except FileNotFoundError:
+                      continue
+              return False
+
+          while proc.poll() is None:
+              if listening_tcp(socket_inodes(pid)):
+                  proc.kill()
+                  sys.stderr.write("ERROR: --self-test process listened on TCP\n")
+                  sys.exit(1)
+              time.sleep(0.005)
+          rc = proc.wait()
+          if rc != 0:
+              sys.exit(rc)
+          print("zero TCP listen: PASS")
+          PY
+          echo "P3 artifact tag ${GITHUB_SHA}"
+
+  p4-deploy:
+    name: P4 — manual desktop release gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    needs: [p3-build-blackbox]
+    if: github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Manual gate
+        run: |
+          echo "Manual release gate approved for preceptor-perf-center"
+          echo "Desktop package only. No ISO rebuild. No LAN/WAN DAST."

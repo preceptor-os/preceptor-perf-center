@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Minimal fixture helper: exactly one argv apply|revert, else exit 64.
+set -euo pipefail
+if [[ "$#" -ne 1 ]]; then
+  echo "usage: apply|revert" >&2
+  exit 64
+fi
+case "$1" in
+  apply|revert) exit 0 ;;
+  *) exit 64 ;;
+esac

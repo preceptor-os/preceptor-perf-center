@@ -1,0 +1,12 @@
+* text=auto eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.desktop text eol=lf
+*.policy text eol=lf
+packaging/preceptor-perf-apply text eol=lf
+ui/preceptor-performance-center text eol=lf

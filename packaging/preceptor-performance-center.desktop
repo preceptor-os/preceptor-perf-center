@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Preceptor Performance Center
+Name[pt_BR]=Central de Performance (Preceptor OS)
+Comment=Read-only performance audit with Polkit apply and revert of the allowlisted profile
+Comment[pt_BR]=Auditoria de performance em modo leitura com apply e revert Polkit do perfil allowlisted
+Exec=preceptor-performance-center
+Icon=preceptor-logo
+Terminal=false
+Categories=System;Settings;
+Keywords=performance;preceptor;thp;swappiness;power;zram;
+StartupNotify=true

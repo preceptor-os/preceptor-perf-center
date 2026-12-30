@@ -1,0 +1,1 @@
+tmpfs /tmp tmpfs rw,nosuid,nodev,noatime,inode64,huge=advise 0 0

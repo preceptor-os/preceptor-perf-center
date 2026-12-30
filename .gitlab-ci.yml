@@ -1,0 +1,232 @@
+# Preceptor Performance Center — ADR-121 P0..P4
+# P3 is adapted: this product has no HTTP listener. Do not start a dummy TCP /health.
+# GitLab sovereign runner is expected to provide `strix`. Jobs still run bash/cargo
+# gates if the rust image does not ship strix; GitHub ubuntu-latest is the public gate.
+# P4 is a manual desktop release gate (no ISO rebuild, no LAN/WAN DAST).
+
+stages:
+  - validate-whitebox
+  - cve-sca
+  - test
+  - build-blackbox
+  - deploy
+
+default:
+  image:
+    name: rust:1.87-slim-bookworm
+    pull_policy: [if-not-present, always]
+
+variables:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C link-arg=-Wl,-z,relro,-z,now -C link-arg=-Wl,-z,noexecstack"
+
+.apt_tools: &apt_tools
+  - apt-get update -qq
+  - apt-get install -y -qq --no-install-recommends python3 binutils ca-certificates grep >/dev/null
+
+p0:validate-whitebox:
+  stage: validate-whitebox
+  timeout: 10m
+  before_script: *apt_tools
+  script:
+    - bash -n packaging/preceptor-perf-apply
+    - bash -n install.sh
+    - "! test -f .env"
+    - "! test -f .env.local"
+    - |
+      if grep -RInE 'BEGIN (RSA |OPENSSH |EC |DSA )?PRIVATE KEY' src ui packaging install.sh Cargo.toml README.md README.pt-BR.md 2>/dev/null; then
+        echo "ERROR: private key material detected" >&2
+        exit 1
+      fi
+    - |
+      sonar_a="NO"
+      sonar_b="SONAR"
+      noscan_a="BEGIN-"
+      noscan_b="NOSCAN"
+      skip_a="sonar."
+      skip_b="skip"
+      sonar_pat="//${sonar_a}${sonar_b}|/\\* *${sonar_a}${sonar_b} *\\*/|${skip_a}${skip_b} *= *true|${noscan_a}${noscan_b}|@SuppressWarnings\\(\"all\"\\)"
+      if grep -RInE "${sonar_pat}" src ui packaging install.sh Cargo.toml README.md README.pt-BR.md 2>/dev/null; then
+        echo "ERROR: Sonar bypass directive detected" >&2
+        exit 1
+      fi
+    - |
+      # WAN hygiene: RFC1918 and personal developer homes.
+      # The helper allowlist may contain the generic /home/<user>/ environment.d pattern.
+      scan_paths=""
+      for p in src ui packaging install.sh Cargo.toml README.md README.pt-BR.md; do
+        if [ -e "$p" ]; then
+          scan_paths="$scan_paths $p"
+        fi
+      done
+      if [ -n "$scan_paths" ]; then
+        if grep -RInE '192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+|172\.(1[6-9]|2[0-9]|3[0-1])\.[0-9]+\.[0-9]+' $scan_paths; then
+          echo "ERROR: RFC1918 address detected in product files" >&2
+          exit 1
+        fi
+        if grep -RInE '/home/[a-z][a-z0-9._-]*/' $scan_paths; then
+          echo "ERROR: concrete personal home path detected" >&2
+          exit 1
+        fi
+        if grep -RInE '/home/[A-Za-z0-9._-]+/\.local/bin/' $scan_paths; then
+          echo "ERROR: personal ~/.local/bin path detected" >&2
+          exit 1
+        fi
+      fi
+      if grep -n '/home/' packaging/preceptor-perf-apply | grep -vE '/home/\[A-Za-z0-9\._-\]\+'; then
+        echo "ERROR: helper /home/ path is not the generic user allowlist" >&2
+        exit 1
+      fi
+    - |
+      if grep -nE 'nvidia-smi|[[:space:]]reboot[[:space:]]|/usr/bin/reboot|systemctl[[:space:]]+reboot' packaging/preceptor-perf-apply; then
+        echo "ERROR: helper contains a forbidden mutation token" >&2
+        exit 1
+      fi
+    - grep -q 'org.preceptor.perf.apply' packaging/org.preceptor.perf.policy
+    - grep -q '/usr/local/libexec/preceptor-perf-apply' packaging/org.preceptor.perf.policy
+    - grep -q 'allow_gui">false' packaging/org.preceptor.perf.policy
+    - grep -q '^Exec=preceptor-performance-center$' packaging/preceptor-performance-center.desktop
+    - |
+      set +e
+      bash packaging/preceptor-perf-apply apply extra
+      extra=$?
+      bash packaging/preceptor-perf-apply
+      noargs=$?
+      bash packaging/preceptor-perf-apply bogus
+      bogus=$?
+      set -e
+      test "$extra" -eq 64
+      test "$noargs" -eq 64
+      test "$bogus" -eq 64
+    - |
+      if command -v strix >/dev/null 2>&1; then
+        strix whitebox . --fail-on-high --sarif strix-whitebox.sarif
+      else
+        echo "strix not present on this GitLab job image; P0 hygiene gates still enforced. Sovereign runner should provide strix."
+      fi
+  artifacts:
+    when: always
+    paths:
+      - strix-whitebox.sarif
+    expire_in: 7 days
+
+p1:cve-sca:
+  stage: cve-sca
+  needs: ["p0:validate-whitebox"]
+  timeout: 20m
+  before_script: *apt_tools
+  script:
+    - |
+      if command -v strix >/dev/null 2>&1; then
+        strix cve-audit . --fail-on-high --sarif strix-cve.sarif
+      else
+        echo "strix not present on this GitLab job image; continuing with cargo audit."
+      fi
+    - |
+      if ! command -v cargo-audit >/dev/null 2>&1; then
+        cargo install cargo-audit --locked
+      fi
+      cargo audit
+  artifacts:
+    when: always
+    paths:
+      - strix-cve.sarif
+    expire_in: 7 days
+
+p2:test:
+  stage: test
+  needs: ["p1:cve-sca"]
+  timeout: 20m
+  image:
+    name: rust:1.87-bookworm
+    pull_policy: [if-not-present, always]
+  before_script: *apt_tools
+  script:
+    - rustup component add rustfmt clippy
+    - cargo fmt --all -- --check
+    - cargo clippy --all-targets --locked -- -D warnings
+    - cargo test --locked
+    - python3 -m py_compile ui/preceptor-performance-center
+
+p3:build-blackbox:
+  stage: build-blackbox
+  needs: ["p2:test"]
+  timeout: 25m
+  before_script: *apt_tools
+  script:
+    - cargo build --release --locked
+    - test -x target/release/preceptor-perf-center
+    - ./target/release/preceptor-perf-center --self-test
+    - |
+      set +e
+      bash packaging/preceptor-perf-apply apply extra
+      extra=$?
+      bash packaging/preceptor-perf-apply
+      noargs=$?
+      set -e
+      test "$extra" -eq 64
+      test "$noargs" -eq 64
+    - readelf -lW target/release/preceptor-perf-center | grep -q "GNU_RELRO"
+    - readelf -dW target/release/preceptor-perf-center | grep -q "BIND_NOW"
+    - |
+      python3 - <<'PY'
+      import os, subprocess, sys, time
+
+      proc = subprocess.Popen(["./target/release/preceptor-perf-center", "--self-test"])
+      pid = proc.pid
+
+      def socket_inodes(pid):
+          inodes = set()
+          fd_dir = f"/proc/{pid}/fd"
+          try:
+              names = os.listdir(fd_dir)
+          except FileNotFoundError:
+              return inodes
+          for name in names:
+              try:
+                  target = os.readlink(os.path.join(fd_dir, name))
+              except OSError:
+                  continue
+              if target.startswith("socket:[") and target.endswith("]"):
+                  inodes.add(target[8:-1])
+          return inodes
+
+      def listening_tcp(inodes):
+          if not inodes:
+              return False
+          for path in ("/proc/net/tcp", "/proc/net/tcp6"):
+              try:
+                  with open(path, encoding="utf-8") as fh:
+                      next(fh, None)
+                      for line in fh:
+                          parts = line.split()
+                          if len(parts) > 9 and parts[3] == "0A" and parts[9] in inodes:
+                              return True
+              except FileNotFoundError:
+                  continue
+          return False
+
+      while proc.poll() is None:
+          if listening_tcp(socket_inodes(pid)):
+              proc.kill()
+              sys.stderr.write("ERROR: --self-test process listened on TCP\n")
+              sys.exit(1)
+          time.sleep(0.005)
+      rc = proc.wait()
+      if rc != 0:
+          sys.exit(rc)
+      print("zero TCP listen: PASS")
+      PY
+    - echo "P3 artifact tag ${CI_COMMIT_SHORT_SHA:-local}"
+  artifacts:
+    paths:
+      - target/release/preceptor-perf-center
+    expire_in: 7 days
+
+p4:deploy:
+  stage: deploy
+  needs: ["p3:build-blackbox"]
+  when: manual
+  script:
+    - echo "Manual release gate approved for preceptor-perf-center"
+    - echo "Desktop package only. No ISO rebuild. No LAN/WAN DAST."

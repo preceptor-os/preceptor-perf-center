@@ -1,0 +1,251 @@
+{
+  "schema_version": "1.0.0",
+  "generated_at": "2026-12-30T19:00:00Z",
+  "scan_duration_ms": 42,
+  "command": "scan",
+  "read_only": true,
+  "host": {
+    "hostname": "templar",
+    "os_name": "Preceptor OS",
+    "kernel": "7.3.9-1-cachyos",
+    "chassis_type": "10",
+    "requested_profile": "auto",
+    "resolved_profile": "laptop",
+    "nvidia_pci_10de": false,
+    "ac_online": true
+  },
+  "summary": {
+    "gate_status": "BLOQUEADO",
+    "pass_count": 8,
+    "warn_count": 6,
+    "fail_count": 1,
+    "critical_count": 1,
+    "high_count": 0,
+    "medium_count": 5,
+    "low_count": 1,
+    "info_count": 8
+  },
+  "findings": [
+    {
+      "id": "perf_profile",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "Chassis 10 resolved as laptop profile",
+      "component": "dmi",
+      "evidence": "chassis_type=10 resolved_profile=laptop requested_profile=auto",
+      "recommendation": "Keep the laptop profile. Apply refuses a requested profile that disagrees with detected chassis.",
+      "apply_eligible": false,
+      "manual_only": false
+    },
+    {
+      "id": "perf_ram_zram",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "zram present and below 80 percent used",
+      "component": "zram0",
+      "evidence": "zram_used_gib=6.3 zram_size_gib=11.7 mem_total_gib=23",
+      "recommendation": "Laptop zram is within the 0.80 used/size budget.",
+      "apply_eligible": false,
+      "manual_only": false
+    },
+    {
+      "id": "perf_tmp_mount",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "/tmp is tmpfs with nosuid and nodev",
+      "component": "tmpfs",
+      "evidence": "/tmp tmpfs nosuid,nodev used_gib=3.0",
+      "recommendation": "Keep /tmp on tmpfs with nosuid,nodev.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_thp",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "Transparent Huge Pages set to madvise",
+      "component": "thp",
+      "evidence": "enabled=[madvise]",
+      "recommendation": "Keep THP on madvise. Never recommend always.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_swappiness",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "Live vm.swappiness matches laptop target 60",
+      "component": "sysctl",
+      "evidence": "vm.swappiness=60 target=60",
+      "recommendation": "Laptop swappiness target remains 60.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_power",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "AC online with performance power profile",
+      "component": "power",
+      "evidence": "ac_online=true power_profile=performance",
+      "recommendation": "Keep the AC performance profile while plugged in.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_cpu_governor",
+      "status": "WARN",
+      "severity": "MEDIUM",
+      "title": "CPU governor is powersave while AC performance is intended",
+      "component": "cpu0",
+      "evidence": "scaling_governor=powersave ac_online=true power_profile=performance",
+      "recommendation": "Governor powersave on AC is advisory in v1. The helper does not change scaling_governor.",
+      "apply_eligible": false,
+      "manual_only": true
+    },
+    {
+      "id": "perf_nvidia_pci",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "No PCI vendor 10de and GRUB without nvidia_drm tokens",
+      "component": "pci",
+      "evidence": "pci_vendors=8086,10ec,144d nvidia_drm=absent",
+      "recommendation": "No NVIDIA PCI device 10de is present. GRUB stays free of nvidia_drm tokens.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_tmp_caches",
+      "status": "WARN",
+      "severity": "LOW",
+      "title": "Build caches resolve under /tmp",
+      "component": "environment",
+      "evidence": "CARGO_TARGET_DIR=/tmp/cargo-target TMPDIR=/tmp",
+      "recommendation": "Move CARGO_TARGET_DIR and related caches off /tmp so tmpfs pressure does not stall builds.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_wifi_band",
+      "status": "WARN",
+      "severity": "MEDIUM",
+      "title": "Wi-Fi associated on 2.4 GHz",
+      "component": "wlan",
+      "evidence": "freq_mhz=2452 channel=9",
+      "recommendation": "Prefer a 5 GHz SSID when available. The helper does not steer Wi-Fi bands.",
+      "apply_eligible": false,
+      "manual_only": true
+    },
+    {
+      "id": "perf_idle_services",
+      "status": "WARN",
+      "severity": "MEDIUM",
+      "title": "Allowlisted idle unit is enabled and active",
+      "component": "systemd",
+      "evidence": "bluetooth.service enabled=true active=true",
+      "recommendation": "Idle services stay advisory in v1. The helper never disables bluetooth, cups, or avahi.",
+      "apply_eligible": false,
+      "manual_only": true
+    },
+    {
+      "id": "perf_sysctl_conflicts",
+      "status": "WARN",
+      "severity": "MEDIUM",
+      "title": "Conflicting vm.swappiness drop-ins",
+      "component": "sysctl.d",
+      "evidence": "90-preceptor-ai.conf=10 vs zz-preceptor-perf.conf=60 last_wins=60",
+      "recommendation": "Align earlier drop-ins with the laptop target 60. Apply may rewrite only the zz-preceptor-perf.conf drop-in.",
+      "apply_eligible": true,
+      "manual_only": false
+    },
+    {
+      "id": "perf_bios_age",
+      "status": "WARN",
+      "severity": "MEDIUM",
+      "title": "BIOS firmware older than 24 months",
+      "component": "dmi",
+      "evidence": "bios_date=2024-03-04 bios_version=R0YET54W",
+      "recommendation": "Update firmware from the vendor. The helper never flashes BIOS.",
+      "apply_eligible": false,
+      "manual_only": true
+    },
+    {
+      "id": "perf_thermal",
+      "status": "PASS",
+      "severity": "INFO",
+      "title": "Package temperature below 85 C",
+      "component": "thermal",
+      "evidence": "x86_pkg_temp_c=73.6",
+      "recommendation": "Package temperature is inside the PASS band below 85 C.",
+      "apply_eligible": false,
+      "manual_only": false
+    },
+    {
+      "id": "perf_helper",
+      "status": "FAIL",
+      "severity": "CRITICAL",
+      "title": "Performance helper is present but not root-owned",
+      "component": "libexec",
+      "evidence": "path=/usr/local/libexec/preceptor-perf-apply owner=nobody:nobody mode=0755",
+      "recommendation": "Install the helper as root:root mode 0755. Apply stays closed while the helper fails trust checks.",
+      "apply_eligible": false,
+      "manual_only": false
+    }
+  ],
+  "plan": {
+    "helper_path": "/usr/local/libexec/preceptor-perf-apply",
+    "helper_trusted": false,
+    "requires_confirm": true,
+    "reboot_required": false,
+    "steps": [
+      {
+        "order": 1,
+        "id": "write_sysctl_dropin",
+        "apply_eligible": true,
+        "detail": "Write /etc/sysctl.d/zz-preceptor-perf.conf vm.swappiness=60"
+      },
+      {
+        "order": 2,
+        "id": "write_thp_madvise",
+        "apply_eligible": true,
+        "detail": "Write /etc/tmpfiles.d/preceptor-perf-thp.conf with madvise"
+      },
+      {
+        "order": 3,
+        "id": "enable_ac_performance_unit",
+        "apply_eligible": true,
+        "detail": "Enable preceptor-perf.service so AC sets the performance power profile"
+      },
+      {
+        "order": 4,
+        "id": "tmp_mount_flags",
+        "apply_eligible": true,
+        "detail": "Keep /tmp tmpfs nosuid,nodev when an fstab line already exists"
+      },
+      {
+        "order": 5,
+        "id": "relocate_tmp_caches",
+        "apply_eligible": true,
+        "detail": "Write user environment.d drop-in so build caches leave /tmp"
+      }
+    ],
+    "manual_only": [
+      {
+        "id": "perf_cpu_governor",
+        "recommendation": "Governor powersave on AC is advisory. The helper does not change scaling_governor."
+      },
+      {
+        "id": "perf_wifi_band",
+        "recommendation": "Prefer a 5 GHz SSID when available. The helper does not steer Wi-Fi bands."
+      },
+      {
+        "id": "perf_idle_services",
+        "recommendation": "Idle services stay advisory in v1. The helper never disables them."
+      },
+      {
+        "id": "perf_bios_age",
+        "recommendation": "Update firmware from the vendor. The helper never flashes BIOS."
+      }
+    ]
+  }
+}

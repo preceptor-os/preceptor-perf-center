@@ -1,0 +1,1672 @@
+#!/usr/bin/env python3
+"""
+Preceptor OS — Performance Center (native KDE Plasma 6 / PyQt6).
+Obsidian card language of the Security Center, with a teal performance accent.
+Unprivileged driver: argv-only subprocess to the Rust engine, schema 1.0.0.
+Zero TCP listen, zero Electron. Privilege stays inside the engine.
+"""
+
+from __future__ import annotations
+
+import codecs
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from PyQt6.QtCore import QEvent, QRect, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QGuiApplication, QIcon, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QFileDialog,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QSizePolicy,
+    QSplitter,
+    QTabWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+LOGO_PNG = "/usr/share/icons/hicolor/512x512/apps/preceptor-logo.png"
+LOGO_SVG = "/usr/share/icons/hicolor/scalable/apps/preceptor-logo.svg"
+SCHEMA_VERSION = "1.0.0"
+SCAN_TIMEOUT_S = 30
+PLAN_TIMEOUT_S = 30
+STATUS_TIMEOUT_S = 30
+APPLY_TIMEOUT_S = 180
+ENGINE_NAME = "preceptor-perf-center"
+FIXTURE_NAME = Path("fixtures") / "scan-sample.json"
+CANONICAL_IDS = (
+    "perf_profile",
+    "perf_ram_zram",
+    "perf_tmp_mount",
+    "perf_thp",
+    "perf_swappiness",
+    "perf_power",
+    "perf_cpu_governor",
+    "perf_nvidia_pci",
+    "perf_tmp_caches",
+    "perf_wifi_band",
+    "perf_idle_services",
+    "perf_sysctl_conflicts",
+    "perf_bios_age",
+    "perf_thermal",
+    "perf_helper",
+)
+
+STYLESHEET = """
+QMainWindow, QWidget {
+    background-color: #171A20;
+    color: #ECEAE4;
+    font-family: 'Noto Sans', sans-serif;
+    font-size: 12.5px;
+}
+QFrame#HeaderCard, QFrame#KpiCard, QFrame#DetailCard, QFrame#BannerCard {
+    background-color: #11141B;
+    border: 1px solid #2B3242;
+    border-radius: 10px;
+}
+QFrame#BannerCard {
+    border-left: 4px solid #14B8A6;
+}
+QLabel#Eyebrow {
+    color: #2DD4BF;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 1.2px;
+}
+QLabel#Title {
+    color: #F8FAFC;
+    font-size: 18px;
+    font-weight: 800;
+}
+QLabel#Sub {
+    color: #94A0B4;
+    font-size: 11.5px;
+}
+QLabel#KpiLabel {
+    color: #94A0B4;
+    font-size: 11px;
+    font-weight: 700;
+}
+QLabel#KpiValue {
+    color: #F8FAFC;
+    font-size: 22px;
+    font-weight: 800;
+}
+QPushButton {
+    background-color: #262C3A;
+    color: #F1F5F9;
+    border: 1px solid #3B4354;
+    border-radius: 6px;
+    padding: 7px 14px;
+    font-weight: 700;
+}
+QPushButton:hover {
+    background-color: #323A4C;
+}
+QPushButton:focus {
+    border: 1px solid #2DD4BF;
+}
+QPushButton:disabled,
+QPushButton#PrimaryBtn:disabled,
+QPushButton#SuccessBtn:disabled,
+QPushButton#DangerBtn:disabled {
+    background-color: #1A1F2B;
+    color: #7C889B;
+    border: 1px solid #2A3142;
+}
+QPushButton#PrimaryBtn {
+    background-color: #0F766E;
+    color: #FFFFFF;
+    border: 1px solid #14B8A6;
+}
+QPushButton#PrimaryBtn:hover {
+    background-color: #0D9488;
+}
+QPushButton#SuccessBtn {
+    background-color: #15803D;
+    color: #FFFFFF;
+    border: 1px solid #16A34A;
+}
+QPushButton#SuccessBtn:hover {
+    background-color: #16A34A;
+}
+QPushButton#DangerBtn {
+    background-color: #9A3412;
+    color: #FFFFFF;
+    border: 1px solid #C2410C;
+}
+QPushButton#DangerBtn:hover {
+    background-color: #C2410C;
+}
+QTabWidget::pane {
+    border: 1px solid #2B3242;
+    border-radius: 8px;
+    background-color: #11141B;
+    top: -1px;
+}
+QTabBar::tab {
+    background-color: #1D222D;
+    color: #A4ACB8;
+    border: 1px solid #2B3242;
+    border-bottom: none;
+    border-top-left-radius: 6px;
+    border-top-right-radius: 6px;
+    padding: 7px 12px;
+    margin-right: 4px;
+    font-weight: 700;
+}
+QTabBar::tab:selected {
+    background-color: #11141B;
+    color: #F8FAFC;
+    border-top: 2px solid #14B8A6;
+}
+QTableWidget {
+    background-color: #0E1117;
+    alternate-background-color: #131720;
+    gridline-color: #222836;
+    border: 1px solid #2B3242;
+    border-radius: 6px;
+    selection-background-color: #16332F;
+    selection-color: #FFFFFF;
+}
+QHeaderView::section {
+    background-color: #1B202B;
+    color: #CBD5E1;
+    border: none;
+    border-bottom: 1px solid #2B3242;
+    padding: 7px 8px;
+    font-weight: 700;
+    font-size: 11.5px;
+}
+QLineEdit, QComboBox {
+    background-color: #0E1117;
+    color: #F1F5F9;
+    border: 1px solid #323A4C;
+    border-radius: 6px;
+    padding: 6px 10px;
+}
+QPlainTextEdit {
+    background-color: #0B0E14;
+    color: #CBD5E1;
+    border: 1px solid #2B3242;
+    border-radius: 6px;
+    font-family: 'JetBrains Mono', 'Noto Sans Mono', monospace;
+    font-size: 11.5px;
+}
+QScrollArea {
+    background-color: transparent;
+    border: none;
+}
+"""
+
+STRINGS = {
+    "en": {
+        "window_title": "Preceptor OS — Performance Center",
+        "eyebrow": "PRECEPTOR OS  ·  SOVEREIGN PERFORMANCE CENTER",
+        "title": "Host performance audit, plan, apply, revert",
+        "subtitle_init": "Starting deterministic read-only scan...",
+        "scan": "Scan host",
+        "scan_short": "Scan",
+        "plan_btn": "Refresh plan",
+        "plan_short": "Plan",
+        "status_btn": "Status slice",
+        "status_short": "Status",
+        "export": "Export JSON",
+        "export_short": "JSON",
+        "locale_btn": "Português",
+        "profile": "Profile",
+        "kpi_pass": "PASS",
+        "kpi_warn": "WARN",
+        "kpi_fail": "FAIL",
+        "kpi_gate": "GATE / PROFILE",
+        "kpi_wait": "Waiting...",
+        "tab_overview": "Overview",
+        "tab_findings": "Findings",
+        "tab_plan": "Plan",
+        "tab_apply": "Apply / Revert",
+        "tab_json": "Raw JSON",
+        "tab_overview_short": "Overview",
+        "tab_findings_short": "Findings",
+        "tab_plan_short": "Plan",
+        "tab_apply_short": "Apply",
+        "tab_json_short": "JSON",
+        "host_card": "Host posture",
+        "attention_card": "Open WARN and FAIL",
+        "col_status": "Status",
+        "col_severity": "Severity",
+        "col_id": "Check",
+        "col_component": "Component",
+        "col_title": "Finding",
+        "col_apply": "Apply",
+        "col_order": "Order",
+        "col_step": "Step",
+        "col_detail": "Detail",
+        "col_reco": "Recommendation",
+        "filter_status": "Status:",
+        "filter_all": "All statuses",
+        "search_ph": "Filter by check id, component, evidence, Wi-Fi, BIOS, governor...",
+        "detail_ph": "Select a finding to inspect evidence, recommendation, and apply eligibility.",
+        "no_match": "No finding matches the current filter.",
+        "eligible_yes": "eligible",
+        "eligible_no": "advisory",
+        "manual_yes": "manual",
+        "plan_banner": (
+            "Plan is read-only. Apply writes only the helper allowlist after confirmation. "
+            "Wi-Fi band, BIOS age, CPU governor, idle services, and thermal stay advisory."
+        ),
+        "plan_steps": "Apply-eligible steps",
+        "plan_manual": "Manual-only findings",
+        "apply_banner": (
+            "This window stays unprivileged. Confirmation sends apply --confirm or revert --confirm "
+            "to the Rust engine. The engine owns the privileged adapter."
+        ),
+        "apply_btn": "Apply performance profile",
+        "revert_btn": "Revert last apply",
+        "apply_disabled_fixture": "Engine required",
+        "log_ph": "Engine stdout and stderr appear here after scan, plan, apply, or revert.",
+        "json_ph": "The last accepted schema 1.0.0 report is shown here.",
+        "scanning": "Running Rust scan ({mode})...",
+        "scan_ok": "Scan finished in {ms} ms. Gate {gate}. PASS {p}  WARN {w}  FAIL {f}.",
+        "fixture_mode": "Development fixture schema 1.0.0 (engine binary not found).",
+        "engine_missing": "Rust engine preceptor-perf-center was not found.",
+        "schema_refuse": "Refused report: schema_version is {got!r}, expected 1.0.0.",
+        "json_error": "Engine stdout is not parseable JSON: {err}",
+        "exit_error": "Engine exited {code}: {err}",
+        "timeout": "Engine timed out after {sec} seconds.",
+        "fail_title": "Scan failed",
+        "confirm_apply_title": "Confirm performance apply",
+        "confirm_apply_body": (
+            "Apply the allowlisted performance profile on this host?\n\n"
+            "Helper trusted: {trusted}\n"
+            "Helper path: {path}\n"
+            "Reboot required: {reboot}\n\n"
+            "Eligible steps:\n{steps}\n\n"
+            "The UI will run:\n{argv}\n\n"
+            "No automatic reboot. BIOS is never flashed."
+        ),
+        "confirm_revert_title": "Confirm performance revert",
+        "confirm_revert_body": (
+            "Restore the helper MANIFEST for the last apply?\n\n"
+            "The UI will run:\n{argv}\n\n"
+            "Revert does not take a profile flag."
+        ),
+        "apply_blocked_fixture": (
+            "Apply and revert need the compiled engine. Fixture mode is read-only."
+        ),
+        "apply_blocked_helper": (
+            "Helper trust is FAIL. Apply stays closed until the helper is root-owned."
+        ),
+        "busy": "An engine command is already running.",
+        "copied": "JSON report written to {path}",
+        "export_title": "Export performance report JSON",
+        "gate_scanning": "SCANNING",
+        "yes": "yes",
+        "no": "no",
+        "host_line": (
+            "{host}  ·  {os}  ·  kernel {kernel}  ·  chassis {chassis}  ·  {profile}  ·  "
+            "AC {ac}  ·  10de {nvidia}  ·  {ms} ms  ·  {source}"
+        ),
+        "kpi_pass_sub": "Checks inside target",
+        "kpi_warn_sub": "Advisory drift",
+        "kpi_fail_sub": "Blocks the gate",
+        "kpi_gate_sub": "{profile}  ·  {n} findings",
+        "none_open": "No WARN or FAIL in the current report.",
+        "source_engine": "engine",
+        "source_fixture": "fixture",
+    },
+    "pt": {
+        "window_title": "Preceptor OS — Central de Performance",
+        "eyebrow": "PRECEPTOR OS  ·  CENTRAL SOBERANA DE PERFORMANCE",
+        "title": "Auditoria de performance, plano, apply e revert",
+        "subtitle_init": "A iniciar varredura determinística só de leitura...",
+        "scan": "Varrer host",
+        "scan_short": "Varrer",
+        "plan_btn": "Atualizar plano",
+        "plan_short": "Plano",
+        "status_btn": "Recorte status",
+        "status_short": "Status",
+        "export": "Exportar JSON",
+        "export_short": "JSON",
+        "locale_btn": "English",
+        "profile": "Perfil",
+        "kpi_pass": "PASS",
+        "kpi_warn": "WARN",
+        "kpi_fail": "FAIL",
+        "kpi_gate": "GATE / PERFIL",
+        "kpi_wait": "Aguardando...",
+        "tab_overview": "Visão geral",
+        "tab_findings": "Achados",
+        "tab_plan": "Plano",
+        "tab_apply": "Apply / Revert",
+        "tab_json": "JSON bruto",
+        "tab_overview_short": "Geral",
+        "tab_findings_short": "Achados",
+        "tab_plan_short": "Plano",
+        "tab_apply_short": "Apply",
+        "tab_json_short": "JSON",
+        "host_card": "Postura do host",
+        "attention_card": "WARN e FAIL abertos",
+        "col_status": "Status",
+        "col_severity": "Severidade",
+        "col_id": "Check",
+        "col_component": "Componente",
+        "col_title": "Achado",
+        "col_apply": "Apply",
+        "col_order": "Ordem",
+        "col_step": "Passo",
+        "col_detail": "Detalhe",
+        "col_reco": "Recomendação",
+        "filter_status": "Status:",
+        "filter_all": "Todos os status",
+        "search_ph": "Filtrar por check, componente, evidência, Wi-Fi, BIOS, governor...",
+        "detail_ph": "Selecione um achado para inspecionar evidência, recomendação e elegibilidade de apply.",
+        "no_match": "Nenhum achado corresponde ao filtro atual.",
+        "eligible_yes": "elegível",
+        "eligible_no": "consultivo",
+        "manual_yes": "manual",
+        "plan_banner": (
+            "O plano é só leitura. O apply grava apenas a allowlist do helper após confirmação. "
+            "Banda Wi-Fi, idade da BIOS, governor, serviços ociosos e térmico permanecem consultivos."
+        ),
+        "plan_steps": "Passos elegíveis para apply",
+        "plan_manual": "Achados só manuais",
+        "apply_banner": (
+            "Esta janela permanece sem privilégio. A confirmação envia apply --confirm ou revert --confirm "
+            "ao motor Rust. O motor é dono do adaptador privilegiado."
+        ),
+        "apply_btn": "Aplicar perfil de performance",
+        "revert_btn": "Reverter último apply",
+        "apply_disabled_fixture": "Motor necessário",
+        "log_ph": "Stdout e stderr do motor aparecem aqui após scan, plan, apply ou revert.",
+        "json_ph": "O último relatório aceite com schema 1.0.0 aparece aqui.",
+        "scanning": "A executar scan Rust ({mode})...",
+        "scan_ok": "Scan concluído em {ms} ms. Gate {gate}. PASS {p}  WARN {w}  FAIL {f}.",
+        "fixture_mode": "Fixture de desenvolvimento schema 1.0.0 (binário do motor ausente).",
+        "engine_missing": "Motor Rust preceptor-perf-center não encontrado.",
+        "schema_refuse": "Relatório recusado: schema_version é {got!r}, esperado 1.0.0.",
+        "json_error": "Stdout do motor não é JSON parseável: {err}",
+        "exit_error": "Motor saiu com {code}: {err}",
+        "timeout": "Motor excedeu o tempo limite de {sec} segundos.",
+        "fail_title": "Falha na varredura",
+        "confirm_apply_title": "Confirmar apply de performance",
+        "confirm_apply_body": (
+            "Aplicar o perfil de performance allowlisted neste host?\n\n"
+            "Helper confiável: {trusted}\n"
+            "Caminho do helper: {path}\n"
+            "Reboot necessário: {reboot}\n\n"
+            "Passos elegíveis:\n{steps}\n\n"
+            "A UI vai executar:\n{argv}\n\n"
+            "Sem reboot automático. A BIOS nunca é gravada."
+        ),
+        "confirm_revert_title": "Confirmar revert de performance",
+        "confirm_revert_body": (
+            "Restaurar o MANIFEST do helper do último apply?\n\n"
+            "A UI vai executar:\n{argv}\n\n"
+            "Revert não recebe flag de perfil."
+        ),
+        "apply_blocked_fixture": (
+            "Apply e revert precisam do motor compilado. O modo fixture é só leitura."
+        ),
+        "apply_blocked_helper": (
+            "A confiança do helper está FAIL. O apply permanece fechado até o helper pertencer a root."
+        ),
+        "busy": "Já existe um comando do motor em execução.",
+        "copied": "Relatório JSON gravado em {path}",
+        "export_title": "Exportar relatório de performance JSON",
+        "gate_scanning": "A VARRER",
+        "yes": "sim",
+        "no": "não",
+        "host_line": (
+            "{host}  ·  {os}  ·  kernel {kernel}  ·  chassis {chassis}  ·  {profile}  ·  "
+            "AC {ac}  ·  10de {nvidia}  ·  {ms} ms  ·  {source}"
+        ),
+        "kpi_pass_sub": "Checks dentro do alvo",
+        "kpi_warn_sub": "Desvio consultivo",
+        "kpi_fail_sub": "Bloqueia o gate",
+        "kpi_gate_sub": "{profile}  ·  {n} achados",
+        "none_open": "Nenhum WARN ou FAIL no relatório atual.",
+        "source_engine": "motor",
+        "source_fixture": "fixture",
+    },
+}
+
+
+def t(locale: str, key: str, **kwargs) -> str:
+    table = STRINGS.get(locale) or STRINGS["en"]
+    text = table.get(key) or STRINGS["en"][key]
+    if kwargs:
+        return text.format(**kwargs)
+    return text
+
+
+def fixture_path() -> Path:
+    return Path(__file__).resolve().parent / FIXTURE_NAME
+
+
+def find_engine_binary() -> str | None:
+    env_bin = os.environ.get("PRECEPTOR_PERF_ENGINE")
+    if env_bin and os.access(env_bin, os.X_OK):
+        return env_bin
+    script_dir = Path(__file__).resolve().parent
+    candidates = [
+        script_dir.parent / "target" / "release" / ENGINE_NAME,
+        script_dir.parent / "bin" / ENGINE_NAME,
+        Path("/usr/bin") / ENGINE_NAME,
+        Path("/usr/local/bin") / ENGINE_NAME,
+        Path.home() / ".local" / "bin" / ENGINE_NAME,
+    ]
+    for candidate in candidates:
+        if candidate.exists() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    found = shutil.which(ENGINE_NAME)
+    if found:
+        return found
+    return None
+
+
+def validate_report(data: object) -> str | None:
+    if not isinstance(data, dict):
+        return "JSON root is not an object"
+    version = data.get("schema_version")
+    if version != SCHEMA_VERSION:
+        return f"schema_version={version!r}"
+    if not isinstance(data.get("findings"), list):
+        return "findings is missing or not a list"
+    if not isinstance(data.get("summary"), dict):
+        return "summary is missing or not an object"
+    if not isinstance(data.get("host"), dict):
+        return "host is missing or not an object"
+    if not isinstance(data.get("plan"), dict):
+        return "plan is missing or not an object"
+    return None
+
+
+def load_fixture() -> dict:
+    path = fixture_path()
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    err = validate_report(data)
+    if err:
+        raise ValueError(err)
+    return data
+
+
+def parse_engine_stdout(stdout: str, locale: str) -> dict:
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise ValueError(t(locale, "json_error", err=str(exc))) from exc
+    err = validate_report(data)
+    if err:
+        got = data.get("schema_version") if isinstance(data, dict) else None
+        if isinstance(data, dict) and data.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError(t(locale, "schema_refuse", got=got))
+        raise ValueError(err)
+    return data
+
+
+def severity_color(sev: str) -> QColor:
+    return {
+        "CRITICAL": QColor("#F87171"),
+        "HIGH": QColor("#FB923C"),
+        "MEDIUM": QColor("#FACC15"),
+        "LOW": QColor("#60A5FA"),
+        "INFO": QColor("#94A3B8"),
+    }.get(sev, QColor("#E2E8F0"))
+
+
+def health_color(status: str) -> QColor:
+    return {
+        "PASS": QColor("#34D399"),
+        "WARN": QColor("#FBBF24"),
+        "FAIL": QColor("#F87171"),
+    }.get(status, QColor("#E2E8F0"))
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+class EngineJsonWorker(QThread):
+    finished_ok = pyqtSignal(dict)
+    failed = pyqtSignal(str)
+
+    def __init__(self, argv: list[str], timeout_s: int, locale: str):
+        super().__init__()
+        self.argv = list(argv)
+        self.timeout_s = timeout_s
+        self.locale = locale
+
+    def run(self):
+        try:
+            proc = subprocess.run(
+                self.argv,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            self.failed.emit(t(self.locale, "timeout", sec=self.timeout_s))
+            return
+        except OSError as exc:
+            self.failed.emit(str(exc))
+            return
+        if proc.returncode not in (0, 2):
+            err = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            self.failed.emit(t(self.locale, "exit_error", code=proc.returncode, err=err))
+            return
+        try:
+            data = parse_engine_stdout(proc.stdout, self.locale)
+        except ValueError as exc:
+            self.failed.emit(str(exc))
+            return
+        self.finished_ok.emit(data)
+
+
+class EngineMutateWorker(QThread):
+    log_line = pyqtSignal(str)
+    finished_ok = pyqtSignal(int, str)
+    failed = pyqtSignal(str)
+
+    def __init__(self, argv: list[str], timeout_s: int, locale: str):
+        super().__init__()
+        self.argv = list(argv)
+        self.timeout_s = timeout_s
+        self.locale = locale
+
+    def run(self):
+        try:
+            proc = subprocess.Popen(
+                self.argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except OSError as exc:
+            self.failed.emit(str(exc))
+            return
+        if proc.stdout is None:
+            self.failed.emit("engine stdout pipe is missing")
+            return
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        fd = proc.stdout.fileno()
+        buf = ""
+        collected: list[str] = []
+        try:
+            while True:
+                raw = os.read(fd, 4096)
+                if not raw:
+                    break
+                buf += decoder.decode(raw, final=False)
+                while "\n" in buf:
+                    raw_line, buf = buf.split("\n", 1)
+                    final_part = raw_line.split("\r")[-1]
+                    cleaned = ANSI_RE.sub("", final_part).rstrip()
+                    collected.append(final_part)
+                    if cleaned.strip():
+                        self.log_line.emit(cleaned.strip())
+            buf += decoder.decode(b"", final=True)
+            if buf:
+                collected.append(buf)
+                cleaned = ANSI_RE.sub("", buf.split("\r")[-1]).strip()
+                if cleaned:
+                    self.log_line.emit(cleaned)
+        finally:
+            proc.stdout.close()
+        try:
+            rc = proc.wait(timeout=self.timeout_s)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            self.failed.emit(t(self.locale, "timeout", sec=self.timeout_s))
+            return
+        self.finished_ok.emit(rc, "\n".join(collected))
+
+
+class PerformanceCenterWindow(QMainWindow):
+    def __init__(self, force_fixture: bool = False):
+        super().__init__()
+        self.locale = "en"
+        self.setWindowTitle(t(self.locale, "window_title"))
+        self._compact = False
+        self._short = False
+        self._fit_to_available_screen()
+        if Path(LOGO_SVG).exists():
+            self.setWindowIcon(QIcon(LOGO_SVG))
+        elif Path(LOGO_PNG).exists():
+            self.setWindowIcon(QIcon(LOGO_PNG))
+
+        self.engine_bin = None if force_fixture else find_engine_binary()
+        self.force_fixture = force_fixture or self.engine_bin is None
+        self.report: dict | None = None
+        self.filtered_findings: list[dict] = []
+        self.json_worker: EngineJsonWorker | None = None
+        self.mutate_worker: EngineMutateWorker | None = None
+        self.source = "fixture" if self.force_fixture else "engine"
+
+        self._build_ui()
+        self._apply_locale()
+        self._apply_responsive_layout()
+        QShortcut(QKeySequence("F5"), self, activated=self.start_scan)
+        QShortcut(QKeySequence("Ctrl+E"), self, activated=self.export_json)
+        self.start_scan()
+
+    def _screen(self):
+        return self.screen() or QGuiApplication.primaryScreen()
+
+    def _floating_panel_reserve(self) -> int:
+        screen = self._screen()
+        if screen is None:
+            return 0
+        full = screen.geometry()
+        avail = screen.availableGeometry()
+        if avail.height() < full.height() - 2 or avail.width() < full.width() - 2:
+            return 0
+        if full.height() <= 800:
+            return 54
+        return 0
+
+    def _work_area(self):
+        screen = self._screen()
+        if screen is None:
+            return None
+        avail = screen.availableGeometry()
+        reserve = self._floating_panel_reserve()
+        if reserve <= 0:
+            return avail
+        return QRect(avail.x(), avail.y(), avail.width(), max(420, avail.height() - reserve))
+
+    def _fit_to_available_screen(self):
+        geo = self._work_area()
+        avail_w = geo.width() if geo is not None else 1280
+        avail_h = geo.height() if geo is not None else 800
+        min_w = min(720, max(640, avail_w - 16))
+        min_h = min(460, max(400, avail_h - 16))
+        self.setMinimumSize(min_w, min_h)
+        target_w = max(min_w, avail_w - 12)
+        target_h = max(min_h, avail_h - 8)
+        self.resize(target_w, target_h)
+        if geo is not None:
+            self.move(geo.x() + 6, geo.y() + 4)
+
+    def _constrain_to_work_area(self):
+        geo = self._work_area()
+        if geo is None:
+            return
+        frame = self.frameGeometry()
+        overflow = (
+            frame.bottom() > geo.bottom()
+            or frame.top() < geo.top()
+            or frame.right() > geo.right()
+            or frame.left() < geo.left()
+        )
+        if self.isMaximized() and self._floating_panel_reserve() > 0:
+            self.showNormal()
+            overflow = True
+        if overflow:
+            self.setGeometry(geo.adjusted(4, 2, -4, -2))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QTimer.singleShot(0, self._constrain_to_work_area)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange:
+            QTimer.singleShot(0, self._constrain_to_work_area)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
+
+    def _busy(self) -> bool:
+        json_busy = self.json_worker is not None and self.json_worker.isRunning()
+        mut_busy = self.mutate_worker is not None and self.mutate_worker.isRunning()
+        return json_busy or mut_busy
+
+    def _set_busy(self, busy: bool):
+        self.btn_scan.setEnabled(not busy)
+        self.btn_plan.setEnabled(not busy)
+        self.btn_status.setEnabled(not busy)
+        self.btn_export.setEnabled(not busy and self.report is not None)
+        self.profile_combo.setEnabled(not busy)
+        self._sync_mutate_buttons()
+
+    def _sync_mutate_buttons(self):
+        busy = self._busy()
+        fixture = self.force_fixture or self.engine_bin is None
+        helper_fail = False
+        if self.report:
+            for item in self.report.get("findings", []):
+                if item.get("id") == "perf_helper" and item.get("status") == "FAIL":
+                    helper_fail = True
+                    break
+            plan = self.report.get("plan") or {}
+            if plan.get("helper_trusted") is False:
+                helper_fail = True
+        can_mutate = (not busy) and (not fixture) and (not helper_fail) and self.report is not None
+        self.btn_apply.setEnabled(can_mutate)
+        self.btn_revert.setEnabled((not busy) and (not fixture) and self.engine_bin is not None)
+        if fixture:
+            self.btn_apply.setText(t(self.locale, "apply_disabled_fixture"))
+            self.btn_apply.setToolTip(t(self.locale, "apply_blocked_fixture"))
+        elif helper_fail:
+            self.btn_apply.setText(t(self.locale, "apply_btn"))
+            self.btn_apply.setToolTip(t(self.locale, "apply_blocked_helper"))
+        else:
+            self.btn_apply.setText(t(self.locale, "apply_btn"))
+            self.btn_apply.setToolTip(t(self.locale, "apply_btn"))
+        self.btn_revert.setText(t(self.locale, "revert_btn"))
+
+    def _apply_responsive_layout(self):
+        if not hasattr(self, "kpi_grid"):
+            return
+        compact = self.width() < 1280 or self.height() < 760
+        short = self.height() < 740
+        stacked_kpis = self.width() < 1100
+        layout_key = (compact, stacked_kpis, short, self.locale)
+        if layout_key == getattr(self, "_layout_key", None):
+            self._apply_short_chrome(short)
+            return
+        self._compact = compact
+        self._short = short
+        self._layout_key = layout_key
+
+        for card in (self.kpi_pass, self.kpi_warn, self.kpi_fail, self.kpi_gate):
+            self.kpi_grid.removeWidget(card[0])
+        if stacked_kpis:
+            self.kpi_grid.addWidget(self.kpi_pass[0], 0, 0)
+            self.kpi_grid.addWidget(self.kpi_warn[0], 0, 1)
+            self.kpi_grid.addWidget(self.kpi_fail[0], 1, 0)
+            self.kpi_grid.addWidget(self.kpi_gate[0], 1, 1)
+        else:
+            self.kpi_grid.addWidget(self.kpi_pass[0], 0, 0)
+            self.kpi_grid.addWidget(self.kpi_warn[0], 0, 1)
+            self.kpi_grid.addWidget(self.kpi_fail[0], 0, 2)
+            self.kpi_grid.addWidget(self.kpi_gate[0], 0, 3)
+
+        kpi_size = "16px" if compact else "20px"
+        self.kpi_pass[1].setStyleSheet(
+            f"color: #34D399; font-size: {kpi_size}; font-weight: 800;"
+        )
+        self.kpi_warn[1].setStyleSheet(
+            f"color: #FBBF24; font-size: {kpi_size}; font-weight: 800;"
+        )
+        self.kpi_fail[1].setStyleSheet(
+            f"color: #F87171; font-size: {kpi_size}; font-weight: 800;"
+        )
+        self.kpi_gate[1].setStyleSheet(
+            f"color: #2DD4BF; font-size: {kpi_size}; font-weight: 800;"
+        )
+
+        if compact:
+            self.tabs.setTabText(0, t(self.locale, "tab_overview_short"))
+            self.tabs.setTabText(1, t(self.locale, "tab_findings_short"))
+            self.tabs.setTabText(2, t(self.locale, "tab_plan_short"))
+            self.tabs.setTabText(3, t(self.locale, "tab_apply_short"))
+            self.tabs.setTabText(4, t(self.locale, "tab_json_short"))
+            self.btn_scan.setText(t(self.locale, "scan_short"))
+            self.btn_plan.setText(t(self.locale, "plan_short"))
+            self.btn_status.setText(t(self.locale, "status_short"))
+            self.btn_export.setText(t(self.locale, "export_short"))
+        else:
+            self.tabs.setTabText(0, t(self.locale, "tab_overview"))
+            self.tabs.setTabText(1, t(self.locale, "tab_findings"))
+            self.tabs.setTabText(2, t(self.locale, "tab_plan"))
+            self.tabs.setTabText(3, t(self.locale, "tab_apply"))
+            self.tabs.setTabText(4, t(self.locale, "tab_json"))
+            self.btn_scan.setText(t(self.locale, "scan"))
+            self.btn_plan.setText(t(self.locale, "plan_btn"))
+            self.btn_status.setText(t(self.locale, "status_btn"))
+            self.btn_export.setText(t(self.locale, "export"))
+
+        for table in (
+            getattr(self, "findings_table", None),
+            getattr(self, "overview_table", None),
+            getattr(self, "plan_table", None),
+            getattr(self, "manual_table", None),
+        ):
+            if table is None:
+                continue
+            table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+            table.setWordWrap(False)
+
+        self._apply_short_chrome(short)
+
+    def _apply_short_chrome(self, short: bool):
+        if hasattr(self, "eyebrow"):
+            self.eyebrow.setVisible(not short)
+        if hasattr(self, "header_logo"):
+            self.header_logo.setVisible(not short)
+        for card in (
+            getattr(self, "kpi_pass", None),
+            getattr(self, "kpi_warn", None),
+            getattr(self, "kpi_fail", None),
+            getattr(self, "kpi_gate", None),
+        ):
+            if card is None:
+                continue
+            card[2].setVisible(not short)
+            card[0].setMaximumHeight(58 if short else 16777215)
+        if hasattr(self, "plan_banner"):
+            self.plan_banner.setVisible(not short)
+        if hasattr(self, "apply_banner"):
+            self.apply_banner.setVisible(not short)
+
+    def _build_ui(self):
+        root = QWidget()
+        self.setCentralWidget(root)
+        main = QVBoxLayout(root)
+        main.setContentsMargins(12, 10, 12, 10)
+        main.setSpacing(10)
+
+        header = QFrame()
+        header.setObjectName("HeaderCard")
+        header_col = QVBoxLayout(header)
+        header_col.setContentsMargins(12, 10, 12, 10)
+        header_col.setSpacing(8)
+
+        title_row = QHBoxLayout()
+        title_row.setSpacing(12)
+        if Path(LOGO_PNG).exists():
+            logo = QLabel()
+            pix = QPixmap(LOGO_PNG).scaled(
+                46,
+                46,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            logo.setPixmap(pix)
+            self.header_logo = logo
+            title_row.addWidget(logo)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.eyebrow = QLabel()
+        self.eyebrow.setObjectName("Eyebrow")
+        self.eyebrow.setWordWrap(True)
+        self.title_lbl = QLabel()
+        self.title_lbl.setObjectName("Title")
+        self.title_lbl.setWordWrap(True)
+        self.subtitle_lbl = QLabel()
+        self.subtitle_lbl.setObjectName("Sub")
+        self.subtitle_lbl.setWordWrap(True)
+        title_col.addWidget(self.eyebrow)
+        title_col.addWidget(self.title_lbl)
+        title_col.addWidget(self.subtitle_lbl)
+        title_row.addLayout(title_col, 1)
+
+        self.gate_badge = QLabel()
+        self.gate_badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.gate_badge.setFixedHeight(34)
+        self.gate_badge.setMinimumWidth(120)
+        self.gate_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        self.gate_badge.setStyleSheet(
+            "background-color: #202531; color: #F8FAFC; border: 1px solid #3B4354; "
+            "border-radius: 6px; padding: 4px 14px; font-weight: 800; font-size: 12px;"
+        )
+        title_row.addWidget(self.gate_badge)
+        header_col.addLayout(title_row)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        self.btn_scan = QPushButton()
+        self.btn_scan.setObjectName("PrimaryBtn")
+        self.btn_scan.clicked.connect(self.start_scan)
+        actions.addWidget(self.btn_scan)
+
+        self.btn_plan = QPushButton()
+        self.btn_plan.clicked.connect(self.start_plan)
+        actions.addWidget(self.btn_plan)
+
+        self.btn_status = QPushButton()
+        self.btn_status.clicked.connect(self.start_status)
+        actions.addWidget(self.btn_status)
+
+        self.btn_export = QPushButton()
+        self.btn_export.clicked.connect(self.export_json)
+        self.btn_export.setEnabled(False)
+        actions.addWidget(self.btn_export)
+
+        self.profile_lbl = QLabel()
+        actions.addWidget(self.profile_lbl)
+        self.profile_combo = QComboBox()
+        self.profile_combo.addItems(["auto", "laptop", "workstation"])
+        actions.addWidget(self.profile_combo)
+
+        self.btn_locale = QPushButton()
+        self.btn_locale.clicked.connect(self.toggle_locale)
+        actions.addWidget(self.btn_locale)
+        actions.addStretch(1)
+        header_col.addLayout(actions)
+        main.addWidget(header)
+
+        self.kpi_grid = QGridLayout()
+        self.kpi_grid.setSpacing(10)
+        self.kpi_pass = self._make_kpi_card("PASS", "—", "#34D399")
+        self.kpi_warn = self._make_kpi_card("WARN", "—", "#FBBF24")
+        self.kpi_fail = self._make_kpi_card("FAIL", "—", "#F87171")
+        self.kpi_gate = self._make_kpi_card("GATE", "—", "#2DD4BF")
+        for card in (self.kpi_pass, self.kpi_warn, self.kpi_fail, self.kpi_gate):
+            card[0].setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            card[2].setWordWrap(True)
+        self.kpi_grid.addWidget(self.kpi_pass[0], 0, 0)
+        self.kpi_grid.addWidget(self.kpi_warn[0], 0, 1)
+        self.kpi_grid.addWidget(self.kpi_fail[0], 0, 2)
+        self.kpi_grid.addWidget(self.kpi_gate[0], 0, 3)
+        main.addLayout(self.kpi_grid)
+
+        self.tabs = QTabWidget()
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.TextElideMode.ElideRight)
+        self._build_tab_overview()
+        self._build_tab_findings()
+        self._build_tab_plan()
+        self._build_tab_apply()
+        self._build_tab_json()
+        main.addWidget(self.tabs, 1)
+
+    def _make_kpi_card(self, label: str, val: str, color_hex: str):
+        card = QFrame()
+        card.setObjectName("KpiCard")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(14, 10, 14, 10)
+        lay.setSpacing(2)
+        lab = QLabel(label)
+        lab.setObjectName("KpiLabel")
+        value = QLabel(val)
+        value.setObjectName("KpiValue")
+        value.setStyleSheet(f"color: {color_hex}; font-size: 20px; font-weight: 800;")
+        sub = QLabel("...")
+        sub.setObjectName("Sub")
+        lay.addWidget(lab)
+        lay.addWidget(value)
+        lay.addWidget(sub)
+        return (card, value, sub, lab)
+
+    def _style_table(self, table: QTableWidget):
+        table.setAlternatingRowColors(True)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.verticalHeader().setVisible(False)
+        table.setShowGrid(False)
+
+    def _build_tab_overview(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        host_card = QFrame()
+        host_card.setObjectName("DetailCard")
+        host_lay = QVBoxLayout(host_card)
+        host_lay.setContentsMargins(12, 10, 12, 10)
+        self.host_title = QLabel()
+        self.host_title.setObjectName("KpiLabel")
+        self.host_body = QLabel()
+        self.host_body.setObjectName("Sub")
+        self.host_body.setWordWrap(True)
+        host_lay.addWidget(self.host_title)
+        host_lay.addWidget(self.host_body)
+        lay.addWidget(host_card)
+
+        self.attention_lbl = QLabel()
+        self.attention_lbl.setStyleSheet("font-weight: 700; color: #E2E8F0;")
+        lay.addWidget(self.attention_lbl)
+
+        self.overview_table = QTableWidget(0, 5)
+        self._style_table(self.overview_table)
+        hh = self.overview_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        self.overview_table.setColumnWidth(0, 72)
+        self.overview_table.setColumnWidth(1, 92)
+        self.overview_table.itemSelectionChanged.connect(self._on_overview_selected)
+        lay.addWidget(self.overview_table, 1)
+        self.tabs.addTab(tab, "Overview")
+
+    def _build_tab_findings(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        filters = QHBoxLayout()
+        self.status_filter_lbl = QLabel()
+        self.status_filter = QComboBox()
+        self.status_filter.addItems(["ALL", "PASS", "WARN", "FAIL"])
+        self.status_filter.currentIndexChanged.connect(self._render_findings_table)
+        self.search_input = QLineEdit()
+        self.search_input.textChanged.connect(self._render_findings_table)
+        filters.addWidget(self.status_filter_lbl)
+        filters.addWidget(self.status_filter)
+        filters.addWidget(self.search_input, 1)
+        lay.addLayout(filters)
+
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        self.findings_table = QTableWidget(0, 6)
+        self._style_table(self.findings_table)
+        hh = self.findings_table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        hh.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        hh.setSectionResizeMode(3, QHeaderView.ResizeMode.Interactive)
+        hh.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        hh.setSectionResizeMode(5, QHeaderView.ResizeMode.Fixed)
+        self.findings_table.setColumnWidth(0, 72)
+        self.findings_table.setColumnWidth(1, 92)
+        self.findings_table.setColumnWidth(3, 140)
+        self.findings_table.setColumnWidth(5, 96)
+        self.findings_table.itemSelectionChanged.connect(self._on_finding_selected)
+        self.findings_table.setMinimumHeight(150)
+        splitter.addWidget(self.findings_table)
+
+        self.finding_detail = QPlainTextEdit()
+        self.finding_detail.setReadOnly(True)
+        self.finding_detail.setMinimumHeight(90)
+        splitter.addWidget(self.finding_detail)
+        splitter.setSizes([340, 170])
+        splitter.setChildrenCollapsible(False)
+        lay.addWidget(splitter, 1)
+        self.tabs.addTab(tab, "Findings")
+
+    def _build_tab_plan(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        banner = QFrame()
+        banner.setObjectName("BannerCard")
+        self.plan_banner = banner
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(12, 6, 12, 6)
+        self.plan_banner_lbl = QLabel()
+        self.plan_banner_lbl.setWordWrap(True)
+        bl.addWidget(self.plan_banner_lbl, 1)
+        lay.addWidget(banner)
+
+        self.plan_meta = QLabel()
+        self.plan_meta.setObjectName("Sub")
+        self.plan_meta.setWordWrap(True)
+        lay.addWidget(self.plan_meta)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        steps_wrap = QWidget()
+        steps_lay = QVBoxLayout(steps_wrap)
+        steps_lay.setContentsMargins(0, 0, 0, 0)
+        steps_lay.setSpacing(6)
+        self.plan_steps_lbl = QLabel()
+        self.plan_steps_lbl.setStyleSheet("font-weight: 700; color: #E2E8F0;")
+        steps_lay.addWidget(self.plan_steps_lbl)
+        self.plan_table = QTableWidget(0, 4)
+        self._style_table(self.plan_table)
+        ph = self.plan_table.horizontalHeader()
+        ph.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
+        ph.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        ph.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        ph.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        self.plan_table.setColumnWidth(0, 64)
+        self.plan_table.setColumnWidth(2, 96)
+        steps_lay.addWidget(self.plan_table, 1)
+        split.addWidget(steps_wrap)
+
+        manual_wrap = QWidget()
+        manual_lay = QVBoxLayout(manual_wrap)
+        manual_lay.setContentsMargins(0, 0, 0, 0)
+        manual_lay.setSpacing(6)
+        self.manual_lbl = QLabel()
+        self.manual_lbl.setStyleSheet("font-weight: 700; color: #E2E8F0;")
+        manual_lay.addWidget(self.manual_lbl)
+        self.manual_table = QTableWidget(0, 2)
+        self._style_table(self.manual_table)
+        mh = self.manual_table.horizontalHeader()
+        mh.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        mh.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        manual_lay.addWidget(self.manual_table, 1)
+        split.addWidget(manual_wrap)
+        split.setSizes([220, 180])
+        split.setChildrenCollapsible(False)
+        lay.addWidget(split, 1)
+        self.tabs.addTab(tab, "Plan")
+
+    def _build_tab_apply(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(10)
+
+        banner = QFrame()
+        banner.setObjectName("BannerCard")
+        self.apply_banner = banner
+        bl = QHBoxLayout(banner)
+        bl.setContentsMargins(12, 6, 12, 6)
+        self.apply_banner_lbl = QLabel()
+        self.apply_banner_lbl.setWordWrap(True)
+        bl.addWidget(self.apply_banner_lbl, 1)
+        lay.addWidget(banner)
+
+        row = QHBoxLayout()
+        self.btn_apply = QPushButton()
+        self.btn_apply.setObjectName("SuccessBtn")
+        self.btn_apply.clicked.connect(self.confirm_apply)
+        self.btn_revert = QPushButton()
+        self.btn_revert.setObjectName("DangerBtn")
+        self.btn_revert.clicked.connect(self.confirm_revert)
+        row.addWidget(self.btn_apply)
+        row.addWidget(self.btn_revert)
+        row.addStretch(1)
+        lay.addLayout(row)
+
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        lay.addWidget(self.log_box, 1)
+        self.tabs.addTab(tab, "Apply / Revert")
+
+    def _build_tab_json(self):
+        tab = QWidget()
+        lay = QVBoxLayout(tab)
+        lay.setContentsMargins(12, 12, 12, 12)
+        self.json_box = QPlainTextEdit()
+        self.json_box.setReadOnly(True)
+        lay.addWidget(self.json_box, 1)
+        self.tabs.addTab(tab, "Raw JSON")
+
+    def toggle_locale(self):
+        self.locale = "pt" if self.locale == "en" else "en"
+        self._layout_key = None
+        self._apply_locale()
+        self._apply_responsive_layout()
+        if self.report:
+            self._render_report()
+
+    def _apply_locale(self):
+        loc = self.locale
+        self.setWindowTitle(t(loc, "window_title"))
+        self.eyebrow.setText(t(loc, "eyebrow"))
+        self.title_lbl.setText(t(loc, "title"))
+        if self.report is None:
+            self.subtitle_lbl.setText(t(loc, "subtitle_init"))
+        self.btn_locale.setText(t(loc, "locale_btn"))
+        self.profile_lbl.setText(t(loc, "profile"))
+        self.kpi_pass[3].setText(t(loc, "kpi_pass"))
+        self.kpi_warn[3].setText(t(loc, "kpi_warn"))
+        self.kpi_fail[3].setText(t(loc, "kpi_fail"))
+        self.kpi_gate[3].setText(t(loc, "kpi_gate"))
+        if self.report is None:
+            for card in (self.kpi_pass, self.kpi_warn, self.kpi_fail, self.kpi_gate):
+                card[2].setText(t(loc, "kpi_wait"))
+            self.gate_badge.setText(t(loc, "gate_scanning"))
+        self.host_title.setText(t(loc, "host_card"))
+        self.attention_lbl.setText(t(loc, "attention_card"))
+        self.overview_table.setHorizontalHeaderLabels(
+            [
+                t(loc, "col_status"),
+                t(loc, "col_severity"),
+                t(loc, "col_id"),
+                t(loc, "col_title"),
+                t(loc, "col_reco"),
+            ]
+        )
+        self.status_filter_lbl.setText(t(loc, "filter_status"))
+        self.search_input.setPlaceholderText(t(loc, "search_ph"))
+        self.findings_table.setHorizontalHeaderLabels(
+            [
+                t(loc, "col_status"),
+                t(loc, "col_severity"),
+                t(loc, "col_id"),
+                t(loc, "col_component"),
+                t(loc, "col_title"),
+                t(loc, "col_apply"),
+            ]
+        )
+        self.finding_detail.setPlaceholderText(t(loc, "detail_ph"))
+        self.plan_banner_lbl.setText(t(loc, "plan_banner"))
+        self.plan_steps_lbl.setText(t(loc, "plan_steps"))
+        self.manual_lbl.setText(t(loc, "plan_manual"))
+        self.plan_table.setHorizontalHeaderLabels(
+            [t(loc, "col_order"), t(loc, "col_step"), t(loc, "col_apply"), t(loc, "col_detail")]
+        )
+        self.manual_table.setHorizontalHeaderLabels([t(loc, "col_id"), t(loc, "col_reco")])
+        self.apply_banner_lbl.setText(t(loc, "apply_banner"))
+        self.log_box.setPlaceholderText(t(loc, "log_ph"))
+        self.json_box.setPlaceholderText(t(loc, "json_ph"))
+        current = self.status_filter.currentText()
+        self.status_filter.blockSignals(True)
+        self.status_filter.clear()
+        self.status_filter.addItem(t(loc, "filter_all"), "ALL")
+        self.status_filter.addItem("PASS", "PASS")
+        self.status_filter.addItem("WARN", "WARN")
+        self.status_filter.addItem("FAIL", "FAIL")
+        idx = max(0, self.status_filter.findData(current if current in ("ALL", "PASS", "WARN", "FAIL") else "ALL"))
+        self.status_filter.setCurrentIndex(idx)
+        self.status_filter.blockSignals(False)
+        self._sync_mutate_buttons()
+
+    def append_log(self, msg: str):
+        self.log_box.appendPlainText(msg)
+
+    def _profile(self) -> str:
+        return self.profile_combo.currentText() or "auto"
+
+    def start_scan(self):
+        self._run_json_command("scan", SCAN_TIMEOUT_S)
+
+    def start_plan(self):
+        self._run_json_command("plan", PLAN_TIMEOUT_S)
+        self.tabs.setCurrentIndex(2)
+
+    def start_status(self):
+        self._run_json_command("status", STATUS_TIMEOUT_S)
+
+    def _run_json_command(self, command: str, timeout_s: int):
+        if self._busy():
+            self.append_log(t(self.locale, "busy"))
+            return
+        if self.force_fixture or self.engine_bin is None:
+            self._load_fixture_report(command)
+            return
+        argv = [self.engine_bin, command, "--json"]
+        if command in ("scan", "plan", "status"):
+            argv.extend(["--profile", self._profile()])
+        self._set_busy(True)
+        mode = t(self.locale, "source_engine")
+        self.subtitle_lbl.setText(t(self.locale, "scanning", mode=f"{command}/{mode}"))
+        self.append_log(f"[{command.upper()}] {' '.join(argv)}")
+        self.json_worker = EngineJsonWorker(argv, timeout_s, self.locale)
+        self.json_worker.finished_ok.connect(self._on_json_finished)
+        self.json_worker.failed.connect(self._on_json_failed)
+        self.json_worker.start()
+
+    def _load_fixture_report(self, command: str):
+        try:
+            data = load_fixture()
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            self._on_json_failed(str(exc))
+            return
+        data = dict(data)
+        data["command"] = command if command in ("scan", "plan", "status") else "scan"
+        self.source = "fixture"
+        self.append_log(f"[FIXTURE] fixtures/scan-sample.json command={data['command']}")
+        self._on_json_finished(data)
+
+    def _on_json_failed(self, err: str):
+        self._set_busy(False)
+        self.subtitle_lbl.setText(err)
+        self.append_log(f"[ERROR] {err}")
+        QMessageBox.critical(self, t(self.locale, "fail_title"), err)
+
+    def _on_json_finished(self, data: dict):
+        self.report = data
+        self._render_report()
+        self._set_busy(False)
+        summary = data["summary"]
+        self.append_log(
+            t(
+                self.locale,
+                "scan_ok",
+                ms=data.get("scan_duration_ms", 0),
+                gate=summary.get("gate_status", "?"),
+                p=summary.get("pass_count", 0),
+                w=summary.get("warn_count", 0),
+                f=summary.get("fail_count", 0),
+            )
+        )
+
+    def _render_report(self):
+        if not self.report:
+            return
+        data = self.report
+        host = data["host"]
+        summary = data["summary"]
+        loc = self.locale
+        source = t(loc, "source_fixture" if self.source == "fixture" else "source_engine")
+        self.subtitle_lbl.setText(
+            t(
+                loc,
+                "host_line",
+                host=host.get("hostname", "?"),
+                os=host.get("os_name", "?"),
+                kernel=host.get("kernel", "?"),
+                chassis=host.get("chassis_type", "?"),
+                profile=host.get("resolved_profile", "?"),
+                ac=t(loc, "yes") if host.get("ac_online") else t(loc, "no"),
+                nvidia=t(loc, "yes") if host.get("nvidia_pci_10de") else t(loc, "no"),
+                ms=data.get("scan_duration_ms", 0),
+                source=source,
+            )
+        )
+        if self.source == "fixture":
+            self.subtitle_lbl.setToolTip(t(loc, "fixture_mode"))
+        else:
+            self.subtitle_lbl.setToolTip(data.get("generated_at", ""))
+
+        gate = summary.get("gate_status", "?")
+        gate_bg = {
+            "BLOQUEADO": "#991B1B",
+            "ATENCAO": "#9A3412",
+            "PARCIAL": "#854D0E",
+            "LIMPO": "#166534",
+        }.get(gate, "#202531")
+        self.gate_badge.setText(f"GATE: {gate}")
+        self.gate_badge.setStyleSheet(
+            f"background-color: {gate_bg}; color: #FFFFFF; border-radius: 6px; "
+            f"padding: 6px 14px; font-weight: 800; font-size: 12px;"
+        )
+
+        findings = data.get("findings") or []
+        self.kpi_pass[1].setText(str(summary.get("pass_count", 0)))
+        self.kpi_pass[2].setText(t(loc, "kpi_pass_sub"))
+        self.kpi_warn[1].setText(str(summary.get("warn_count", 0)))
+        self.kpi_warn[2].setText(t(loc, "kpi_warn_sub"))
+        self.kpi_fail[1].setText(str(summary.get("fail_count", 0)))
+        self.kpi_fail[2].setText(t(loc, "kpi_fail_sub"))
+        self.kpi_gate[1].setText(str(gate))
+        self.kpi_gate[2].setText(
+            t(
+                loc,
+                "kpi_gate_sub",
+                profile=host.get("resolved_profile", "?"),
+                n=len(findings),
+            )
+        )
+
+        self.host_body.setText(
+            f"hostname={host.get('hostname', '?')}   "
+            f"requested={host.get('requested_profile', '?')}   "
+            f"resolved={host.get('resolved_profile', '?')}   "
+            f"read_only={data.get('read_only')}   "
+            f"command={data.get('command')}   "
+            f"schema={data.get('schema_version')}"
+        )
+        self._render_overview_table()
+        self._render_findings_table()
+        self._render_plan()
+        self.json_box.setPlainText(json.dumps(data, indent=2, ensure_ascii=False))
+        self.btn_export.setEnabled(True)
+        self._sync_mutate_buttons()
+
+    def _render_overview_table(self):
+        if not self.report:
+            return
+        rank = {"FAIL": 0, "WARN": 1}
+        rows = [
+            item
+            for item in self.report.get("findings", [])
+            if item.get("status") in ("WARN", "FAIL")
+        ]
+        rows.sort(key=lambda it: (rank.get(it.get("status", ""), 9), it.get("id", "")))
+        self.overview_table.setRowCount(len(rows))
+        bold = QFont()
+        bold.setBold(True)
+        if not rows:
+            self.attention_lbl.setText(t(self.locale, "none_open"))
+        else:
+            self.attention_lbl.setText(t(self.locale, "attention_card"))
+        for r, item in enumerate(rows):
+            st = QTableWidgetItem(item.get("status", ""))
+            st.setForeground(health_color(item.get("status", "")))
+            st.setFont(bold)
+            sev = QTableWidgetItem(item.get("severity", ""))
+            sev.setForeground(severity_color(item.get("severity", "")))
+            ident = QTableWidgetItem(item.get("id", ""))
+            title = QTableWidgetItem(item.get("title", ""))
+            reco = QTableWidgetItem(item.get("recommendation", ""))
+            for c, cell in enumerate((st, sev, ident, title, reco)):
+                self.overview_table.setItem(r, c, cell)
+
+    def _on_overview_selected(self):
+        idxs = self.overview_table.selectionModel().selectedRows()
+        if not idxs or not self.report:
+            return
+        row = idxs[0].row()
+        rank = {"FAIL": 0, "WARN": 1}
+        open_rows = [
+            item
+            for item in self.report.get("findings", [])
+            if item.get("status") in ("WARN", "FAIL")
+        ]
+        open_rows.sort(key=lambda it: (rank.get(it.get("status", ""), 9), it.get("id", "")))
+        if row < 0 or row >= len(open_rows):
+            return
+        target_id = open_rows[row].get("id")
+        self.tabs.setCurrentIndex(1)
+        self.status_filter.setCurrentIndex(0)
+        self.search_input.setText(target_id or "")
+
+    def _render_findings_table(self):
+        if not self.report:
+            return
+        status_sel = self.status_filter.currentData() or "ALL"
+        query = self.search_input.text().strip().lower()
+        rows = []
+        for item in self.report.get("findings", []):
+            if status_sel != "ALL" and item.get("status") != status_sel:
+                continue
+            if query:
+                hay = " ".join(
+                    [
+                        str(item.get("id", "")),
+                        str(item.get("component", "")),
+                        str(item.get("title", "")),
+                        str(item.get("evidence", "")),
+                        str(item.get("recommendation", "")),
+                    ]
+                ).lower()
+                if query not in hay:
+                    continue
+            rows.append(item)
+        order = {cid: i for i, cid in enumerate(CANONICAL_IDS)}
+        rows.sort(key=lambda it: order.get(it.get("id", ""), 99))
+        self.filtered_findings = rows
+        self.findings_table.setRowCount(len(rows))
+        bold = QFont()
+        bold.setBold(True)
+        loc = self.locale
+        for r, item in enumerate(rows):
+            st = QTableWidgetItem(item.get("status", ""))
+            st.setForeground(health_color(item.get("status", "")))
+            st.setFont(bold)
+            sev = QTableWidgetItem(item.get("severity", ""))
+            sev.setForeground(severity_color(item.get("severity", "")))
+            ident = QTableWidgetItem(item.get("id", ""))
+            comp = QTableWidgetItem(item.get("component", ""))
+            title = QTableWidgetItem(item.get("title", ""))
+            title.setToolTip(item.get("title", ""))
+            if item.get("manual_only"):
+                apply_txt = t(loc, "manual_yes")
+            elif item.get("apply_eligible"):
+                apply_txt = t(loc, "eligible_yes")
+            else:
+                apply_txt = t(loc, "eligible_no")
+            apply_it = QTableWidgetItem(apply_txt)
+            for c, cell in enumerate((st, sev, ident, comp, title, apply_it)):
+                self.findings_table.setItem(r, c, cell)
+        if rows:
+            self.findings_table.selectRow(0)
+        else:
+            self.finding_detail.setPlainText(t(loc, "no_match"))
+
+    def _on_finding_selected(self):
+        idxs = self.findings_table.selectionModel().selectedRows()
+        if not idxs:
+            return
+        row = idxs[0].row()
+        if row < 0 or row >= len(self.filtered_findings):
+            return
+        item = self.filtered_findings[row]
+        text = (
+            f"id: {item.get('id')}    status: {item.get('status')}    "
+            f"severity: {item.get('severity')}\n"
+            f"component: {item.get('component')}\n"
+            f"apply_eligible: {item.get('apply_eligible')}    "
+            f"manual_only: {item.get('manual_only')}\n"
+            f"title: {item.get('title')}\n"
+            f"evidence: {item.get('evidence')}\n"
+            f"recommendation: {item.get('recommendation')}"
+        )
+        self.finding_detail.setPlainText(text)
+
+    def _render_plan(self):
+        if not self.report:
+            return
+        plan = self.report.get("plan") or {}
+        loc = self.locale
+        trusted = plan.get("helper_trusted")
+        self.plan_meta.setText(
+            f"helper_path={plan.get('helper_path', '?')}    "
+            f"helper_trusted={trusted}    "
+            f"requires_confirm={plan.get('requires_confirm')}    "
+            f"reboot_required={plan.get('reboot_required')}"
+        )
+        steps = plan.get("steps") or []
+        self.plan_table.setRowCount(len(steps))
+        for r, step in enumerate(steps):
+            order = QTableWidgetItem(str(step.get("order", r + 1)))
+            ident = QTableWidgetItem(str(step.get("id", "")))
+            eligible = t(loc, "eligible_yes") if step.get("apply_eligible") else t(loc, "eligible_no")
+            el_it = QTableWidgetItem(eligible)
+            detail = QTableWidgetItem(str(step.get("detail", "")))
+            for c, cell in enumerate((order, ident, el_it, detail)):
+                self.plan_table.setItem(r, c, cell)
+        manual = plan.get("manual_only") or []
+        self.manual_table.setRowCount(len(manual))
+        for r, item in enumerate(manual):
+            self.manual_table.setItem(r, 0, QTableWidgetItem(str(item.get("id", ""))))
+            self.manual_table.setItem(r, 1, QTableWidgetItem(str(item.get("recommendation", ""))))
+
+    def confirm_apply(self):
+        if self.force_fixture or self.engine_bin is None:
+            QMessageBox.information(
+                self, t(self.locale, "apply_btn"), t(self.locale, "apply_blocked_fixture")
+            )
+            return
+        if not self.report:
+            return
+        plan = self.report.get("plan") or {}
+        helper_fail = plan.get("helper_trusted") is False
+        for item in self.report.get("findings", []):
+            if item.get("id") == "perf_helper" and item.get("status") == "FAIL":
+                helper_fail = True
+        if helper_fail:
+            QMessageBox.warning(
+                self, t(self.locale, "apply_btn"), t(self.locale, "apply_blocked_helper")
+            )
+            return
+        steps = plan.get("steps") or []
+        step_lines = "\n".join(
+            f"{step.get('order', i)}. {step.get('id')}: {step.get('detail')}"
+            for i, step in enumerate(steps, start=1)
+        ) or "—"
+        argv = [self.engine_bin, "apply", "--confirm"]
+        body = t(
+            self.locale,
+            "confirm_apply_body",
+            trusted=plan.get("helper_trusted"),
+            path=plan.get("helper_path", "?"),
+            reboot=plan.get("reboot_required"),
+            steps=step_lines,
+            argv=" ".join(argv),
+        )
+        ans = QMessageBox.question(
+            self,
+            t(self.locale, "confirm_apply_title"),
+            body,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._run_mutate(argv)
+
+    def confirm_revert(self):
+        if self.force_fixture or self.engine_bin is None:
+            QMessageBox.information(
+                self, t(self.locale, "revert_btn"), t(self.locale, "apply_blocked_fixture")
+            )
+            return
+        argv = [self.engine_bin, "revert", "--confirm"]
+        ans = QMessageBox.question(
+            self,
+            t(self.locale, "confirm_revert_title"),
+            t(self.locale, "confirm_revert_body", argv=" ".join(argv)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if ans != QMessageBox.StandardButton.Yes:
+            return
+        self._run_mutate(argv)
+
+    def _run_mutate(self, argv: list[str]):
+        if self._busy():
+            self.append_log(t(self.locale, "busy"))
+            return
+        self.tabs.setCurrentIndex(3)
+        self._set_busy(True)
+        self.append_log(f"[MUTATE] {' '.join(argv)}")
+        self.mutate_worker = EngineMutateWorker(argv, APPLY_TIMEOUT_S, self.locale)
+        self.mutate_worker.log_line.connect(self.append_log)
+        self.mutate_worker.finished_ok.connect(self._on_mutate_done)
+        self.mutate_worker.failed.connect(self._on_json_failed)
+        self.mutate_worker.start()
+
+    def _on_mutate_done(self, rc: int, stdout: str):
+        self.append_log(f"[MUTATE] exit {rc}")
+        if rc in (0, 2) and stdout.strip().startswith("{"):
+            try:
+                data = parse_engine_stdout(stdout, self.locale)
+                self.source = "engine"
+                self.report = data
+                self._render_report()
+            except ValueError as exc:
+                self.append_log(f"[WARN] {exc}")
+        self._set_busy(False)
+        if rc in (0, 2):
+            self.start_scan()
+
+    def export_json(self):
+        if not self.report:
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            t(self.locale, "export_title"),
+            str(Path.home() / "preceptor-perf-report.json"),
+            "JSON (*.json)",
+        )
+        if path:
+            Path(path).write_text(
+                json.dumps(self.report, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+            self.append_log(t(self.locale, "copied", path=path))
+
+
+def main() -> int:
+    force_fixture = "--fixture" in sys.argv
+    app = QApplication(sys.argv)
+    app.setApplicationName("preceptor-performance-center")
+    app.setStyleSheet(STYLESHEET)
+    win = PerformanceCenterWindow(force_fixture=force_fixture)
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

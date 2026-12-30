@@ -1,0 +1,9 @@
+/target
+/dist
+SPEC.md
+implementation_plan.md
+ARCHITECTURE.md
+walkthrough.md
+*.pyc
+__pycache__/
+.DS_Store
