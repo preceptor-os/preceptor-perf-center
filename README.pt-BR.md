@@ -1,8 +1,8 @@
 # Central de Performance Preceptor (`preceptor-perf-center`)
 
-[![Repositório](https://img.shields.io/badge/Preceptor_OS-Motor_de_Performance-0F766E?style=for-the-badge)](https://github.com/preceptor-os/preceptor-perf-center)
+[![Repositório](https://img.shields.io/badge/Preceptor_OS-Motor_de_Performance-D11F2C?style=for-the-badge)](https://github.com/preceptor-os/preceptor-perf-center)
 [![Núcleo](https://img.shields.io/badge/Nucleo-Rust_Somente_Leitura-171A20?style=for-the-badge&logo=rust&logoColor=white)](./src)
-[![Desktop](https://img.shields.io/badge/KDE_Plasma_6-PyQt6_Teal-14B8A6?style=for-the-badge)](#central-desktop-preceptor-performance-center)
+[![Desktop](https://img.shields.io/badge/KDE_Plasma_6-Obsidian_Crimson-D11F2C?style=for-the-badge)](#central-desktop-preceptor-performance-center)
 [![Licença: MIT](https://img.shields.io/badge/Licenca-MIT-282C35?style=for-the-badge)](./LICENSE)
 
 Auditoria nativa de performance em Linux, plano somente leitura e apply assistido por Polkit de um perfil allowlisted. O motor é um binário standalone para hosts Arch Linux, CachyOS e Preceptor OS com KDE Plasma 6.
@@ -12,7 +12,7 @@ Documentação em inglês: [README.md](./README.md).
 Este repositório é a fonte canônica de:
 
 - **`preceptor-perf-center`**: motor Rust sem privilégio para scan, plan e status (`schema_version` `1.0.0`).
-- **`preceptor-performance-center`**: aplicação desktop nativa PyQt6 com acento teal de performance.
+- **`preceptor-performance-center`**: aplicação desktop nativa PyQt6 com a identidade Preceptor Obsidian/Crimson.
 - **`packaging/preceptor-perf-apply`**: helper Polkit de injeção zero em `/usr/local/libexec/preceptor-perf-apply`.
 
 Versão atual da crate: `0.1.0`. Repositório canônico: [https://github.com/preceptor-os/preceptor-perf-center](https://github.com/preceptor-os/preceptor-perf-center).
@@ -128,7 +128,7 @@ O workflow de GitHub Release (`.github/workflows/release.yml`) empacota `precept
 
 ## Central desktop (`preceptor-performance-center`)
 
-A janela PyQt6 está em [`ui/preceptor-performance-center`](./ui/preceptor-performance-center). Mantém o layout de cards Obsidian da Central de Segurança e usa teal `#14B8A6` como acento de performance.
+A janela PyQt6 está em [`ui/preceptor-performance-center`](./ui/preceptor-performance-center). Usa a mesma identidade Obsidian/Crimson da Central de Segurança: fundo `#171A20`, cards `#11141B`, hairline `#2B3242` e acentos Crimson `#D11F2C` / `#E02432` / `#C82330`. Quando o painel unificado existir, ele é `preceptor-panel` (alvo público: [https://github.com/preceptor-os/preceptor-panel](https://github.com/preceptor-os/preceptor-panel)).
 
 - Abas: KPIs da visão geral, Achados, Plano, Apply / Revert, JSON bruto.
 - O locale padrão é inglês. O botão de locale troca a janela para português.
