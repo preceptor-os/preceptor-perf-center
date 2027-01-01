@@ -1,5 +1,7 @@
 # Preceptor Performance Center (`preceptor-perf-center`)
 
+> **Desktop UI migrated.** The PyQt6 window `preceptor-performance-center` moved to [Preceptor Panel](https://github.com/preceptor-os/preceptor-panel). This repository remains the performance scan, plan, and apply engine.
+
 [![Repository](https://img.shields.io/badge/Preceptor_OS-Performance_Engine-D11F2C?style=for-the-badge)](https://github.com/preceptor-os/preceptor-perf-center)
 [![Core](https://img.shields.io/badge/Core-Rust_Read--Only-171A20?style=for-the-badge&logo=rust&logoColor=white)](./src)
 [![Desktop](https://img.shields.io/badge/KDE_Plasma_6-Obsidian_Crimson-D11F2C?style=for-the-badge)](#desktop-center-preceptor-performance-center)
